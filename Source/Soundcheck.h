@@ -448,7 +448,7 @@ public:
         bool first = true;
         for (auto& tr : take->tracks)
         {
-            auto** t = tmp.getArrayOfWritePointers();
+            float* const* t = tmp.getArrayOfWritePointers();
             for (int c = 0; c < tr->numChannels; ++c)
                 juce::FloatVectorOperations::clear(t[c], want);
 
