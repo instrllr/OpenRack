@@ -7,6 +7,7 @@
 #include "PluginImages.h"
 #include "PluginCategories.h"
 #include "ParamFaders.h"
+#include "SoundcheckPanel.h"
 #if OPENRACK_SPLASH_FRAMES
  #include "SplashData.h"
 #endif
@@ -2168,6 +2169,12 @@ public:
         addChildComponent(eqPanel);
         addChildComponent(inputsPanel);
         addChildComponent(showsPanel);
+        addChildComponent(soundPanel);
+        if (engine.ownsAudioDevice())
+            addAndMakeVisible(soundBtn);
+        soundBtn.setButtonText("Soundcheck");
+        soundBtn.setTooltip("Virtual soundcheck: record the inputs, or play a recording through the racks without the band");
+        soundBtn.onClick = [this] { toggleSoundcheck(); };
         addChildComponent(patchPanel);
         addChildComponent(midiPanel);
 
@@ -2383,7 +2390,7 @@ public:
 
     void paintOverChildren(juce::Graphics& g) override
     {
-        if (splash != nullptr || editorHost.isVisible() || inputsPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible())
+        if (splash != nullptr || editorHost.isVisible() || inputsPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible())
             return;
 
         // Magnifier icon inside the search box
@@ -2427,9 +2434,10 @@ public:
         auto r = getLocalBounds().reduced(16);
 
         auto top = r.removeFromTop(40);
-        for (auto* b : { &loadBtn, &patchBtn, &midiBtn, &hotBtn, &inputsBtn, &audioBtn, &scanBtn })
+        const int btnW = soundBtn.isVisible() ? 104 : 116;
+        for (auto* b : { &loadBtn, &soundBtn, &patchBtn, &midiBtn, &hotBtn, &inputsBtn, &audioBtn, &scanBtn })
             if (b->isVisible())
-                b->setBounds(top.removeFromRight(116).reduced(3, 3));
+                b->setBounds(top.removeFromRight(btnW).reduced(3, 3));
 
         if (engine.ownsAudioDevice())
         {
@@ -2455,6 +2463,8 @@ public:
         patchPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
                              r.getBottom() - hotStrip.getY());
         showsPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
+                             r.getBottom() - hotStrip.getY());
+        soundPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
                              r.getBottom() - hotStrip.getY());
         inputsPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
                               r.getBottom() - hotStrip.getY());
@@ -2615,7 +2625,7 @@ public:
     // Drag and drop: plugins (from the list or hot strip) and rack rows
     bool isInterestedInDragSource(const SourceDetails& d) override
     {
-        if (inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible())
+        if (inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible())
             return false;
         const auto s = d.description.toString();
         return s.startsWith("add:") || s.startsWith("move:");
@@ -2647,7 +2657,7 @@ public:
     // Dropping plugin files (.vst3 / .component) onto the window scans and adds them.
     bool isInterestedInFileDrag(const juce::StringArray& files) override
     {
-        if (editorHost.isVisible() || inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible())
+        if (editorHost.isVisible() || inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible())
             return false;
         for (auto& f : files)
             if (isPluginFile(f)) return true;
@@ -3263,6 +3273,7 @@ private:
             if (inputsPanel.isVisible()) toggleInputs();
             if (showsPanel.isVisible()) toggleShows();
             if (patchPanel.isVisible()) togglePatch();
+            if (soundPanel.isVisible()) toggleSoundcheck();
             midiPanel.refreshDevices();
             midiPanel.refresh();
         }
@@ -3286,6 +3297,8 @@ private:
                 toggleShows();
             if (midiPanel.isVisible())
                 toggleMidi();
+            if (soundPanel.isVisible())
+                toggleSoundcheck();
             patchPanel.refresh();
         }
         patchPanel.setVisible(show);
@@ -3308,12 +3321,34 @@ private:
                 closeInlineEditor(true);
             if (inputsPanel.isVisible())
                 toggleInputs();
+            if (soundPanel.isVisible())
+                toggleSoundcheck();
             showsPanel.setCurrent(currentShow);
         }
         showsPanel.setVisible(show);
         if (show)
             showsPanel.toFront(false);
         updateShowTitle();
+        repaint();
+    }
+
+    void toggleSoundcheck()
+    {
+        const bool show = ! soundPanel.isVisible();
+        if (show)
+        {
+            if (editorHost.isVisible())
+                closeInlineEditor(true);
+            if (patchPanel.isVisible()) togglePatch();
+            if (midiPanel.isVisible()) toggleMidi();
+            if (showsPanel.isVisible()) toggleShows();
+            if (inputsPanel.isVisible()) toggleInputs();
+            soundPanel.refresh();
+        }
+        soundPanel.setVisible(show);
+        if (show)
+            soundPanel.toFront(false);
+        soundBtn.setButtonText(show ? "Rack" : "Soundcheck");
         repaint();
     }
 
@@ -3330,6 +3365,8 @@ private:
                 toggleShows();
             if (editorHost.isVisible())
                 closeInlineEditor(true);
+            if (soundPanel.isVisible())
+                toggleSoundcheck();
             inputsPanel.sync();
         }
         inputsPanel.setVisible(show);
@@ -3944,6 +3981,13 @@ private:
 
         engine.pollDevices();
 
+        if (engine.getSoundcheck().isRecording())
+            s = "REC  " + juce::String(engine.getSoundcheck().getRecordedSeconds(), 0) + " s   -   " + s;
+        else if (engine.getSoundcheck().isPlaying())
+            s = "SOUNDCHECK PLAYING  \"" + engine.getSoundcheck().getLoadedName() + "\"   -   " + s;
+        else if (engine.getSoundcheck().isLoaded())
+            s = "Soundcheck take loaded (inputs replaced)   -   " + s;
+
         if (checking > 0)
             s = "Checking " + checkingName + " in a separate process before loading it...";
 
@@ -4301,6 +4345,8 @@ private:
     MidiPanel midiPanel { engine.midi };
     MidiActivityLed midiLed { engine.midi };
     ParamFaderBar paramBar { engine };
+    SoundcheckPanel soundPanel { engine };
+    juce::TextButton soundBtn;
     std::unique_ptr<SplashOverlay> splash;
     juce::Slider tempoSlider;
     juce::Label tempoLabel;

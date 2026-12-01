@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include "Sandbox.h"
+#include "Soundcheck.h"
 #include "ChannelEq.h"
 #include "MidiControl.h"
 #include "RemotePlugin.h"
@@ -502,6 +503,34 @@ public:
     }
 
     bool ownsAudioDevice() const { return ownsDevice; }
+
+    //--------------------------------------------------------------------------
+    // Virtual soundcheck (standalone app): record the inputs, play takes back in their place.
+    Soundcheck& getSoundcheck() { return soundcheck; }
+
+    // Starts recording every audio input the device has.
+    bool startSoundcheckRecording(juce::String& error)
+    {
+        return soundcheck.startRecording(sampleRate, deviceInputPairs.load() * 2, error);
+    }
+
+    // With a take loaded the patch bay offers at least as many inputs as the take has,
+    // so it can be used with no interface connected.
+    bool loadSoundcheck(const juce::File& dir, juce::String& error)
+    {
+        if (! soundcheck.load(dir, error))
+            return false;
+        numInputPairs = juce::jmax(deviceInputPairs.load(), soundcheck.getLoadedPairs());
+        if (onChanged) onChanged();
+        return true;
+    }
+
+    void unloadSoundcheck()
+    {
+        soundcheck.unload();
+        numInputPairs = deviceInputPairs.load();
+        if (onChanged) onChanged();
+    }
 
     //--------------------------------------------------------------------------
     // Plugin mode: called by the host.
@@ -1288,11 +1317,16 @@ private:
     {
         explicit DeviceCallback(RackEngine& e) : engine(e) {}
 
-        void audioDeviceAboutToStart(juce::AudioIODevice* d) override { engine.deviceStarting(d); }
+        void audioDeviceAboutToStart(juce::AudioIODevice* d) override
+        {
+            engine.soundcheck.prepare(d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples());
+            engine.deviceStarting(d);
+        }
 
         void audioDeviceStopped() override
         {
-            engine.numInputPairs = 0;
+            engine.deviceInputPairs = 0;
+            engine.numInputPairs = engine.soundcheck.getLoadedPairs();
             engine.numOutputPairs = 0;
             lastStart = 0.0;
             warm = 0;
@@ -1304,7 +1338,9 @@ private:
         {
             const double t0 = juce::Time::getMillisecondCounterHiRes();
             midi.clear();
-            engine.processMulti(in, numIn, out, numOut, numSamples, midi, nullptr);
+            int numFeed = numIn;
+            const float* const* feed = engine.soundcheck.process(in, numIn, numSamples, engine.sampleRate, numFeed);
+            engine.processMulti(feed, numFeed, out, numOut, numSamples, midi, nullptr);
             const double t1 = juce::Time::getMillisecondCounterHiRes();
 
             const double budget = 1000.0 * (double) numSamples / juce::jmax(1.0, engine.sampleRate);
@@ -1477,7 +1513,8 @@ private:
         blockSize = d->getCurrentBufferSizeSamples();
         prepareGraph(sampleRate, blockSize);
 
-        numInputPairs = (d->getActiveInputChannels().countNumberOfSetBits() + 1) / 2;
+        deviceInputPairs = (d->getActiveInputChannels().countNumberOfSetBits() + 1) / 2;
+        numInputPairs = juce::jmax(deviceInputPairs.load(), soundcheck.getLoadedPairs());
         numOutputPairs = (d->getActiveOutputChannels().countNumberOfSetBits() + 1) / 2;
 
         std::weak_ptr<int> alive = aliveToken;
@@ -1829,6 +1866,8 @@ private:
     juce::AudioProcessorGraph graph;
     juce::AudioProcessorGraph::Node::Ptr audioIn, audioOut;
     juce::AudioBuffer<float> work;
+    Soundcheck soundcheck;
+    std::atomic<int> deviceInputPairs { 0 };
     std::unique_ptr<DeviceCallback> deviceCallback;
 
     std::vector<std::unique_ptr<Rack>> racks;

@@ -155,6 +155,31 @@ jobs:
           & ./pv/pluginval.exe --strictness-level 5 --validate-in-process --timeout-ms 120000 $vst3.FullName 2>&1 | Tee-Object -FilePath pluginval.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # Virtual soundcheck self-test: records synthetic inputs, plays them back, checks the audio.
+      - name: Soundcheck self-test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          BIN=$(find build/OpenRack_artefacts -type f -name OpenRack | head -1)
+          timeout 120 xvfb-run -a "$BIN" --soundchecktest 2>&1 | tee soundcheck.txt
+          grep -q "SOUNDCHECK TEST PASSED" soundcheck.txt
+
+      - name: Soundcheck self-test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          BIN=$(find build/OpenRack_artefacts -maxdepth 5 -type f -path "*OpenRack.app/Contents/MacOS/OpenRack" | head -1)
+          perl -e 'alarm 120; exec @ARGV' "$BIN" --soundchecktest 2>&1 | tee soundcheck.txt
+          grep -q "SOUNDCHECK TEST PASSED" soundcheck.txt
+
+      - name: Soundcheck self-test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build/OpenRack_artefacts -Recurse -Filter OpenRack.exe | Select-Object -First 1
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--soundchecktest" -RedirectStandardOutput soundcheck.txt -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); Get-Content soundcheck.txt; exit 1 }
+          Get-Content soundcheck.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+
       # Out-of-process hosting self-test: loads OpenRack's own VST3 through a helper process,
       # pushes audio through it, then kills the helper and checks that it recovers.
       - name: Out-of-process host self-test (Linux)

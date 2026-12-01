@@ -173,6 +173,114 @@ public:
     }
 };
 
+// --soundchecktest: records synthetic inputs, plays the take back and checks the audio comes back intact.
+static bool runSoundcheckTest()
+{
+    auto fail = [](const char* m) { std::printf("SOUNDCHECK TEST FAILED: %s\n", m); return false; };
+
+    const auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("openrack-soundcheck-test");
+    dir.deleteRecursively();
+    Soundcheck::folderOverride() = dir;
+
+    constexpr double sr = 48000.0;
+    constexpr int block = 256, blocks = 300, nch = 4;
+    auto sample = [](int ch, int i) -> float
+    {
+        if (ch == 0) return 0.5f * std::sin(0.05f * (float) i);
+        if (ch == 1) return 0.25f * std::sin(0.11f * (float) i);
+        if (ch == 3) return (float) ((i * 7919) % 2000 - 1000) / 4000.0f;
+        return 0.0f;                                  // input 3 stays silent: it must not be kept
+    };
+
+    juce::String err;
+    juce::File takeDir;
+    {
+        Soundcheck sc;
+        sc.setReadTimeoutMs(2000);
+        sc.prepare(sr, block);
+        if (! sc.startRecording(sr, nch, err)) return fail(err.toRawUTF8());
+
+        std::vector<std::vector<float>> bufs((size_t) nch, std::vector<float>((size_t) block));
+        const float* ptrs[nch];
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int c = 0; c < nch; ++c)
+            {
+                for (int i = 0; i < block; ++i)
+                    bufs[(size_t) c][(size_t) i] = sample(c, b * block + i);
+                ptrs[c] = bufs[(size_t) c].data();
+            }
+            int n = nch;
+            sc.process(ptrs, nch, block, sr, n);
+            juce::Thread::sleep(1);
+        }
+        takeDir = sc.stopRecording();
+        if (takeDir == juce::File()) return fail("nothing was recorded");
+        if (takeDir.getChildFile("In 03.wav").existsAsFile()) return fail("silent input was kept");
+        for (auto* n : { "In 01.wav", "In 02.wav", "In 04.wav" })
+            if (! takeDir.getChildFile(n).existsAsFile()) return fail("missing recorded file");
+
+        const auto info = Soundcheck::describe(takeDir);
+        if (info.numChannels != 4 || info.numFiles != 3) return fail("take description is wrong");
+        if (std::abs(info.seconds - (double) (blocks * block) / sr) > 0.01) return fail("take length is wrong");
+    }
+
+    // Playback, same rate: bit-exact up to the 24-bit file format.
+    {
+        Soundcheck sc;
+        sc.setReadTimeoutMs(2000);
+        sc.prepare(sr, block);
+        if (! sc.load(takeDir, err)) return fail(err.toRawUTF8());
+        if (sc.getLoadedPairs() != 2) return fail("loaded pairs wrong");
+        sc.play();
+
+        double worst = 0.0;
+        int total = 0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            int n = 0;
+            const float* const* out = sc.process(nullptr, 0, block, sr, n);
+            if (n < 4) return fail("playback gave too few channels");
+            if (out[2] != nullptr) return fail("silent input should not play");
+            for (int c : { 0, 1, 3 })
+                for (int i = 0; i < block; ++i)
+                    worst = juce::jmax(worst, (double) std::abs(out[c][i] - sample(c, b * block + i)));
+            ++total;
+        }
+        if (worst > 1.0e-5) { std::printf("worst error %g\n", worst); return fail("played audio differs from recorded audio"); }
+        if (sc.isPlaying()) return fail("playback should have stopped at the end");
+
+        // Loop
+        sc.setLoop(true);
+        sc.seekSeconds(0.0);
+        sc.play();
+        for (int b = 0; b < blocks + 20; ++b)
+        {
+            int n = 0;
+            sc.process(nullptr, 0, block, sr, n);
+        }
+        if (! sc.isPlaying()) return fail("looping playback stopped");
+        sc.stop();
+
+        // Different device rate: runs at the right speed.
+        sc.setLoop(false);
+        sc.prepare(44100.0, block);
+        sc.seekSeconds(0.0);
+        sc.play();
+        for (int b = 0; b < 50; ++b)
+        {
+            int n = 0;
+            sc.process(nullptr, 0, block, 44100.0, n);
+        }
+        const double expected = 50.0 * block / 44100.0;
+        if (std::abs(sc.getPositionSeconds() - expected) > 0.01) return fail("resampled playback speed is wrong");
+    }
+
+    dir.deleteRecursively();
+    std::printf("SOUNDCHECK TEST PASSED\n");
+    return true;
+}
+
 class OpenRackApplication : public juce::JUCEApplication
 {
 public:
@@ -200,6 +308,13 @@ public:
                     setApplicationReturnValue(1);
                     quit();
                 }
+                return;
+            }
+
+            if (a.contains("--soundchecktest"))
+            {
+                setApplicationReturnValue(runSoundcheckTest() ? 0 : 1);
+                quit();
                 return;
             }
 
