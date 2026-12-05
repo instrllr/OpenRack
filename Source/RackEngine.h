@@ -862,6 +862,52 @@ public:
         return (channel == 0 ? f.listPeakL : f.listPeakR).exchange(0.0f);
     }
 
+    // Level at a rack's input since the last call (for the overview page).
+    float takeRackInputPeak(int i, int channel)
+    {
+        if (! valid(i)) return 0.0f;
+        auto& g = *static_cast<GainProcessor*>(racks[(size_t) i]->inNode->getProcessor());
+        return (channel == 0 ? g.listPeakL : g.listPeakR).exchange(0.0f);
+    }
+
+    // Any rack's chain, read-only (the editing calls below act on the selected rack).
+    juce::String getRackSlotName(int i, int s) const
+    {
+        return valid(i) && s >= 0 && s < getRackNumSlots(i) ? racks[(size_t) i]->slots[(size_t) s].desc.name : juce::String();
+    }
+
+    bool isRackSlotBypassed(int i, int s) const
+    {
+        return valid(i) && s >= 0 && s < getRackNumSlots(i) && racks[(size_t) i]->slots[(size_t) s].node->isBypassed();
+    }
+
+    // True when the rack has plugins and none of them is bypassed.
+    bool isRackActive(int i) const
+    {
+        if (! valid(i) || racks[(size_t) i]->slots.empty()) return false;
+        for (auto& sl : racks[(size_t) i]->slots)
+            if (sl.node->isBypassed()) return false;
+        return true;
+    }
+
+    void setRackPluginsBypassed(int i, bool b)
+    {
+        if (! valid(i)) return;
+        for (auto& sl : racks[(size_t) i]->slots)
+            sl.node->setBypassed(b);
+        notify();
+    }
+
+    int getRackLatency(int i) const
+    {
+        int total = 0;
+        if (valid(i))
+            for (auto& sl : racks[(size_t) i]->slots)
+                if (! sl.node->isBypassed())
+                    total += sl.node->getProcessor()->getLatencySamples();
+        return total;
+    }
+
     //--------------------------------------------------------------------------
     // The selected rack: its fader and meters
     float getFaderGain() const { return getRackGain(selected); }

@@ -1386,6 +1386,8 @@ public:
 
 // One row in the racks sidebar: number, name, patching summary, mute / solo and a level meter.
 // Clicks on the empty parts fall through to the list, which selects the rack.
+#include "OverviewPanel.h"
+
 class RackRow : public juce::Component, private juce::Timer
 {
 public:
@@ -2170,6 +2172,18 @@ public:
         addChildComponent(inputsPanel);
         addChildComponent(showsPanel);
         addChildComponent(soundPanel);
+        addChildComponent(overviewPanel);
+        addAndMakeVisible(overviewBtn);
+        overviewBtn.setButtonText("Overview");
+        overviewBtn.setTooltip("All racks side by side as channel strips, like SuperRack's overview page");
+        overviewBtn.onClick = [this] { toggleOverview(); };
+        overviewPanel.onOpenSlot = [this](int rack, int slot)
+        {
+            engine.selectRack(rack);
+            toggleOverview();
+            showInlineEditor(slot);
+        };
+        overviewPanel.onAddPlugin = [this](int rack) { showAddPluginMenu(rack); };
         if (engine.ownsAudioDevice())
             addAndMakeVisible(soundBtn);
         soundBtn.setButtonText("Soundcheck");
@@ -2390,7 +2404,7 @@ public:
 
     void paintOverChildren(juce::Graphics& g) override
     {
-        if (splash != nullptr || editorHost.isVisible() || inputsPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible())
+        if (splash != nullptr || editorHost.isVisible() || inputsPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible() || overviewPanel.isVisible())
             return;
 
         // Magnifier icon inside the search box
@@ -2434,8 +2448,8 @@ public:
         auto r = getLocalBounds().reduced(16);
 
         auto top = r.removeFromTop(40);
-        const int btnW = soundBtn.isVisible() ? 104 : 116;
-        for (auto* b : { &loadBtn, &soundBtn, &patchBtn, &midiBtn, &hotBtn, &inputsBtn, &audioBtn, &scanBtn })
+        const int btnW = soundBtn.isVisible() ? 96 : 108;
+        for (auto* b : { &loadBtn, &overviewBtn, &soundBtn, &patchBtn, &midiBtn, &hotBtn, &inputsBtn, &audioBtn, &scanBtn })
             if (b->isVisible())
                 b->setBounds(top.removeFromRight(btnW).reduced(3, 3));
 
@@ -2466,6 +2480,8 @@ public:
                              r.getBottom() - hotStrip.getY());
         soundPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
                              r.getBottom() - hotStrip.getY());
+        overviewPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
+                                r.getBottom() - hotStrip.getY());
         inputsPanel.setBounds(hotStrip.getX(), hotStrip.getY(), hotStrip.getWidth(),
                               r.getBottom() - hotStrip.getY());
 
@@ -2625,7 +2641,7 @@ public:
     // Drag and drop: plugins (from the list or hot strip) and rack rows
     bool isInterestedInDragSource(const SourceDetails& d) override
     {
-        if (inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible())
+        if (inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible() || overviewPanel.isVisible())
             return false;
         const auto s = d.description.toString();
         return s.startsWith("add:") || s.startsWith("move:");
@@ -2657,7 +2673,7 @@ public:
     // Dropping plugin files (.vst3 / .component) onto the window scans and adds them.
     bool isInterestedInFileDrag(const juce::StringArray& files) override
     {
-        if (editorHost.isVisible() || inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible())
+        if (editorHost.isVisible() || inputsPanel.isVisible() || eqPanel.isVisible() || showsPanel.isVisible() || patchPanel.isVisible() || midiPanel.isVisible() || soundPanel.isVisible() || overviewPanel.isVisible())
             return false;
         for (auto& f : files)
             if (isPluginFile(f)) return true;
@@ -3274,6 +3290,7 @@ private:
             if (showsPanel.isVisible()) toggleShows();
             if (patchPanel.isVisible()) togglePatch();
             if (soundPanel.isVisible()) toggleSoundcheck();
+            if (overviewPanel.isVisible()) toggleOverview();
             midiPanel.refreshDevices();
             midiPanel.refresh();
         }
@@ -3299,6 +3316,8 @@ private:
                 toggleMidi();
             if (soundPanel.isVisible())
                 toggleSoundcheck();
+            if (overviewPanel.isVisible())
+                toggleOverview();
             patchPanel.refresh();
         }
         patchPanel.setVisible(show);
@@ -3323,6 +3342,8 @@ private:
                 toggleInputs();
             if (soundPanel.isVisible())
                 toggleSoundcheck();
+            if (overviewPanel.isVisible())
+                toggleOverview();
             showsPanel.setCurrent(currentShow);
         }
         showsPanel.setVisible(show);
@@ -3330,6 +3351,63 @@ private:
             showsPanel.toFront(false);
         updateShowTitle();
         repaint();
+    }
+
+    void toggleOverview()
+    {
+        const bool show = ! overviewPanel.isVisible();
+        if (show)
+        {
+            if (editorHost.isVisible())
+                closeInlineEditor(true);
+            if (patchPanel.isVisible()) togglePatch();
+            if (midiPanel.isVisible()) toggleMidi();
+            if (showsPanel.isVisible()) toggleShows();
+            if (inputsPanel.isVisible()) toggleInputs();
+            if (soundPanel.isVisible()) toggleSoundcheck();
+            overviewPanel.sync();
+        }
+        overviewPanel.setVisible(show);
+        if (show)
+            overviewPanel.toFront(false);
+        overviewBtn.setButtonText(show ? "Rack" : "Overview");
+        repaint();
+    }
+
+    // The "+" in an empty slot of the overview: pick a plugin, grouped by type.
+    void showAddPluginMenu(int rack)
+    {
+        engine.selectRack(rack);
+        const auto types = engine.knownPlugins.getTypes();
+        std::map<juce::String, juce::PopupMenu> byCat;
+        std::vector<juce::PluginDescription> chosen;
+        for (const auto& t : types)
+        {
+            if (t.isInstrument)
+                continue;
+            chosen.push_back(t);
+            byCat[PluginCategories::of(t)].addItem((int) chosen.size(), t.name + "  -  " + t.manufacturerName);
+        }
+        if (chosen.empty())
+        {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "No plugins yet",
+                                                   "Use \"Scan plugins\" first, then add plugins here.");
+            return;
+        }
+
+        juce::PopupMenu m;
+        for (auto& c : PluginCategories::all())
+        {
+            auto it = byCat.find(c);
+            if (it != byCat.end())
+                m.addSubMenu(c, it->second);
+        }
+        juce::Component::SafePointer<MainComponent> safe(this);
+        m.showMenuAsync(juce::PopupMenu::Options(), [safe, chosen](int r)
+        {
+            if (safe != nullptr && r > 0 && r <= (int) chosen.size())
+                safe->addPluginDesc(chosen[(size_t) r - 1]);
+        });
     }
 
     void toggleSoundcheck()
@@ -3343,6 +3421,7 @@ private:
             if (midiPanel.isVisible()) toggleMidi();
             if (showsPanel.isVisible()) toggleShows();
             if (inputsPanel.isVisible()) toggleInputs();
+            if (overviewPanel.isVisible()) toggleOverview();
             soundPanel.refresh();
         }
         soundPanel.setVisible(show);
@@ -3367,6 +3446,8 @@ private:
                 closeInlineEditor(true);
             if (soundPanel.isVisible())
                 toggleSoundcheck();
+            if (overviewPanel.isVisible())
+                toggleOverview();
             inputsPanel.sync();
         }
         inputsPanel.setVisible(show);
@@ -3868,6 +3949,8 @@ private:
     {
         // Keep the faders in step with a rack loaded by the host or from a file.
         syncFaders();
+        if (overviewPanel.isVisible())
+            overviewPanel.sync();
         tempoSlider.setValue(engine.getTempo(), juce::dontSendNotification);
         rebuildFilter();
         rackList.updateContent();
@@ -4346,7 +4429,8 @@ private:
     MidiActivityLed midiLed { engine.midi };
     ParamFaderBar paramBar { engine };
     SoundcheckPanel soundPanel { engine };
-    juce::TextButton soundBtn;
+    OverviewPanel overviewPanel { engine };
+    juce::TextButton soundBtn, overviewBtn;
     std::unique_ptr<SplashOverlay> splash;
     juce::Slider tempoSlider;
     juce::Label tempoLabel;
