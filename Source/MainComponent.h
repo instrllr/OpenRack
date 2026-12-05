@@ -2028,6 +2028,28 @@ public:
         scanBtn.onClick = [this] { showScanner(); };
         audioBtn.onClick = [this] { showAudioSettings(); };
         hotBtn.onClick = [this] { showHotMenu(); };
+
+        // Scan / audio / hot plugins live in one "Setup" menu, so the toolbar stays roomy.
+        for (auto* b : { &scanBtn, &audioBtn, &hotBtn })
+            b->setVisible(false);
+        addAndMakeVisible(setupBtn);
+        setupBtn.setButtonText("Setup");
+        setupBtn.setTooltip("Scan plugins, audio settings and hot plugins");
+        setupBtn.onClick = [this]
+        {
+            juce::PopupMenu m;
+            m.addItem(1, "Scan plugins...");
+            m.addItem(2, "Audio settings...", engine.ownsAudioDevice());
+            m.addItem(3, "Hot plugins...");
+            juce::Component::SafePointer<MainComponent> safe(this);
+            m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&setupBtn), [safe](int r)
+            {
+                if (safe == nullptr) return;
+                if (r == 1) safe->showScanner();
+                if (r == 2) safe->showAudioSettings();
+                if (r == 3) safe->showHotMenu();
+            });
+        };
         loadBtn.onClick = [this] { toggleShows(); };
         bypassAllBtn.onClick = [this] { engine.setAllBypassed(! engine.areAllBypassed()); };
         clearBtn.onClick = [this] { confirmClear(); };
@@ -2166,7 +2188,6 @@ public:
         addAndMakeVisible(masterMeter);
 
         // As a plugin the DAW owns the audio device, so there is nothing to configure.
-        audioBtn.setVisible(engine.ownsAudioDevice());
         inputsBtn.setVisible(! engine.ownsAudioDevice());
         addChildComponent(eqPanel);
         addChildComponent(inputsPanel);
@@ -2448,10 +2469,16 @@ public:
         auto r = getLocalBounds().reduced(16);
 
         auto top = r.removeFromTop(40);
-        const int btnW = soundBtn.isVisible() ? 96 : 108;
-        for (auto* b : { &loadBtn, &overviewBtn, &soundBtn, &patchBtn, &midiBtn, &hotBtn, &inputsBtn, &audioBtn, &scanBtn })
-            if (b->isVisible())
-                b->setBounds(top.removeFromRight(btnW).reduced(3, 3));
+        {
+            int count = 0;
+            for (auto* b : { &loadBtn, &overviewBtn, &soundBtn, &patchBtn, &midiBtn, &inputsBtn, &setupBtn })
+                if (b->isVisible()) ++count;
+            const int room = top.getWidth() - (engine.ownsAudioDevice() ? 214 : 0) - 240;     // the title keeps its space
+            const int btnW = juce::jlimit(70, 112, room / juce::jmax(1, count));
+            for (auto* b : { &loadBtn, &overviewBtn, &soundBtn, &patchBtn, &midiBtn, &inputsBtn, &setupBtn })
+                if (b->isVisible())
+                    b->setBounds(top.removeFromRight(btnW).reduced(3, 3));
+        }
 
         if (engine.ownsAudioDevice())
         {
@@ -3246,7 +3273,7 @@ private:
         m.addItem(10000, "Clear usage history", hot.hasAnyUsage());
 
         juce::Component::SafePointer<MainComponent> safe(this);
-        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&hotBtn), [safe, ids](int r)
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&setupBtn), [safe, ids](int r)
         {
             if (safe == nullptr || r <= 0)
                 return;
@@ -4422,6 +4449,7 @@ private:
     juce::TextEditor searchBox;
     juce::ComboBox categoryBox;
     juce::String categoryFilter;
+    juce::TextButton setupBtn;
     juce::TextButton scanBtn, audioBtn, hotBtn, loadBtn, bypassAllBtn, clearBtn, inputsBtn, addRackBtn, removeRackBtn, eqBtn, patchBtn, groupsBtn, midiBtn;
     std::array<SnapButton, kNumSnapshots> snapBtns;
     juce::Label snapLabel;
