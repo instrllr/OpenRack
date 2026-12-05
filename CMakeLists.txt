@@ -8,6 +8,14 @@ FetchContent_Declare(JUCE
     GIT_SHALLOW ON)
 FetchContent_MakeAvailable(JUCE)
 
+# Which commit this build came from, shown in the status bar so it is clear which build is running.
+execute_process(COMMAND git rev-parse --short HEAD
+                WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                OUTPUT_VARIABLE OPENRACK_GIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT OPENRACK_GIT)
+    set(OPENRACK_GIT "dev")
+endif()
+
 juce_add_gui_app(OpenRack
     PRODUCT_NAME "OpenRack"
     ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/OpenRackIcon.png"
@@ -32,7 +40,7 @@ juce_add_binary_data(OpenRackSplashData
     HEADER_NAME SplashData.h
     NAMESPACE SplashData
     SOURCES Resources/splash.frames)
-target_compile_definitions(OpenRack PRIVATE OPENRACK_SPLASH_FRAMES=1)
+target_compile_definitions(OpenRack PRIVATE OPENRACK_SPLASH_FRAMES=1 OPENRACK_BUILD="${OPENRACK_GIT}")
 target_link_libraries(OpenRack PRIVATE OpenRackSplashData)
 
 target_link_libraries(OpenRack PRIVATE
@@ -69,6 +77,7 @@ juce_add_plugin(OpenRackPlugin
 target_sources(OpenRackPlugin PRIVATE Source/PluginProcessor.cpp)
 
 target_compile_definitions(OpenRackPlugin PUBLIC
+    OPENRACK_BUILD="${OPENRACK_GIT}"
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0

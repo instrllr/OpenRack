@@ -4064,6 +4064,10 @@ private:
 
         engine.pollDevices();
 
+       #ifdef OPENRACK_BUILD
+        s += "      build " OPENRACK_BUILD;
+       #endif
+
         if (engine.getSoundcheck().isRecording())
             s = "REC  " + juce::String(engine.getSoundcheck().getRecordedSeconds(), 0) + " s   -   " + s;
         else if (engine.getSoundcheck().isPlaying())
