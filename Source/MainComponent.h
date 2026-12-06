@@ -2222,6 +2222,7 @@ public:
             setApplicationCommandManagerToWatch(&commandManager);
             appleExtra.addCommandItem(&commandManager, cmdSettings);
             juce::MenuBarModel::setMacMainMenu(this, &appleExtra);
+            setupBtn.setVisible(false);      // the menu bar covers it
         }
        #endif
         addChildComponent(patchPanel);
