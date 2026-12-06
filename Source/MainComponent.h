@@ -3612,18 +3612,60 @@ private:
 
     void showSnapshotMenu(int i)
     {
+        const auto cfg = engine.getSnapshotSettings(i);
+        static const double fades[] = { 0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0 };
+
         juce::PopupMenu m;
         m.addItem(1, "Store current rack in snapshot " + juce::String(i + 1));
         m.addItem(2, "Recall snapshot " + juce::String(i + 1), engine.hasSnapshot(i));
         m.addItem(3, "Clear snapshot " + juce::String(i + 1), engine.hasSnapshot(i));
+        m.addSeparator();
+
+        juce::PopupMenu fadeMenu;
+        for (int k = 0; k < (int) std::size(fades); ++k)
+            fadeMenu.addItem(10 + k, fades[k] <= 0.0 ? juce::String("Instant") : juce::String(fades[k]) + " s",
+                             true, std::abs(cfg.fadeSeconds - fades[k]) < 0.01);
+        m.addSubMenu("Fade time (levels and mutes glide)", fadeMenu);
+
+        juce::PopupMenu scopeMenu;
+        scopeMenu.addItem(50, "Everything (all racks, patching, tempo)", true, cfg.scope.empty());
+        scopeMenu.addSeparator();
+        for (int k = 0; k < engine.getNumRacks(); ++k)
+            scopeMenu.addItem(100 + k, juce::String(k + 1) + "  " + engine.getRackName(k), true,
+                              std::find(cfg.scope.begin(), cfg.scope.end(), k) != cfg.scope.end());
+        m.addSubMenu(cfg.scope.empty() ? "Scope: everything" : "Scope: " + juce::String((int) cfg.scope.size()) + " rack(s) only",
+                     scopeMenu);
 
         juce::Component::SafePointer<MainComponent> safe(this);
-        m.showMenuAsync(juce::PopupMenu::Options(), [safe, i](int r)
+        m.showMenuAsync(juce::PopupMenu::Options(), [safe, i, cfg](int r)
         {
-            if (safe == nullptr) return;
-            if (r == 1)      safe->engine.storeSnapshot(i);
+            if (safe == nullptr || r == 0) return;
+            auto& e = safe->engine;
+            if (r == 1)      e.storeSnapshot(i);
             else if (r == 2) safe->recallSnapshot(i);
-            else if (r == 3) safe->engine.clearSnapshot(i);
+            else if (r == 3) e.clearSnapshot(i);
+            else if (r >= 10 && r < 10 + (int) std::size(fades))
+            {
+                auto c = cfg;
+                c.fadeSeconds = fades[r - 10];
+                e.setSnapshotSettings(i, c);
+            }
+            else if (r == 50)
+            {
+                auto c = cfg;
+                c.scope.clear();
+                e.setSnapshotSettings(i, c);
+            }
+            else if (r >= 100)
+            {
+                auto c = cfg;
+                const int k = r - 100;
+                auto it = std::find(c.scope.begin(), c.scope.end(), k);
+                if (it != c.scope.end()) c.scope.erase(it);
+                else c.scope.push_back(k);
+                std::sort(c.scope.begin(), c.scope.end());
+                e.setSnapshotSettings(i, c);
+            }
         });
     }
 

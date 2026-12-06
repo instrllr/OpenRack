@@ -1081,6 +1081,28 @@ public:
     bool hasSnapshot(int i) const { return i >= 0 && i < kNumSnapshots && snapshots[(size_t) i] != nullptr; }
     int getCurrentSnapshot() const { return currentSnapshot; }
 
+    // Per snapshot: how long recalling it takes (rack levels and mutes glide instead of jumping) and
+    // which racks it changes. An empty scope means everything; a scoped recall touches only those racks
+    // (and leaves patching, tempo and the master alone).
+    struct SnapSettings
+    {
+        double fadeSeconds = 0.0;
+        std::vector<int> scope;
+    };
+
+    SnapSettings getSnapshotSettings(int i) const
+    {
+        return i >= 0 && i < kNumSnapshots ? snapSettings[(size_t) i] : SnapSettings();
+    }
+
+    void setSnapshotSettings(int i, const SnapSettings& s)
+    {
+        if (i < 0 || i >= kNumSnapshots) return;
+        snapSettings[(size_t) i] = s;
+        snapSettings[(size_t) i].fadeSeconds = juce::jlimit(0.0, 30.0, s.fadeSeconds);
+        notify();
+    }
+
     void storeSnapshot(int i)
     {
         if (i < 0 || i >= kNumSnapshots) return;
@@ -1093,6 +1115,7 @@ public:
     {
         if (! hasSnapshot(i)) return;
         snapshots[(size_t) i].reset();
+        snapSettings[(size_t) i] = {};
         if (currentSnapshot == i) currentSnapshot = -1;
         notify();
     }
@@ -1130,26 +1153,41 @@ public:
             }
         }
 
+        const auto settings = snapSettings[(size_t) i];
+        const bool scoped = ! settings.scope.empty();
+        const double fade = settings.fadeSeconds;
+
+        if (scoped)
+        {
+            juce::StringArray skipped;
+            for (int k : settings.scope)
+            {
+                if (k < 0 || k >= (int) rackEls.size() || k >= (int) racks.size())
+                    continue;
+                if (! rackMatches(*racks[(size_t) k], *rackEls[(size_t) k]))
+                {
+                    skipped.add(racks[(size_t) k]->name);
+                    continue;
+                }
+                recallRack(*racks[(size_t) k], *rackEls[(size_t) k], fade);
+            }
+            applyMuteSolo();
+            rebuildConnections();
+            notify();
+            if (done)
+                done(skipped.isEmpty() ? juce::String()
+                                       : "These racks have different plugins in the snapshot, so they were left as they are: "
+                                             + skipped.joinIntoString(", "));
+            return;
+        }
+
         if (same)
         {
             applyGroupsXml(*xml);
             applyParamFadersXml(*xml);
             for (size_t k = 0; k < rackEls.size(); ++k)
             {
-                auto& r = *racks[k];
-                auto* re = rackEls[k];
-                applyRackSettings(r, *re);
-
-                size_t m = 0;
-                for (auto* se : re->getChildWithTagNameIterator("Slot"))
-                {
-                    juce::MemoryBlock mb;
-                    mb.fromBase64Encoding(se->getStringAttribute("state"));
-                    if (mb.getSize() > 0)
-                        r.slots[m].node->getProcessor()->setStateInformation(mb.getData(), (int) mb.getSize());
-                    r.slots[m].node->setBypassed(se->getBoolAttribute("bypass"));
-                    ++m;
-                }
+                recallRack(*racks[k], *rackEls[k], fade);
             }
             applyInputsXml(*xml);
             masterGain.store((float) xml->getDoubleAttribute("master", 1.0));
@@ -1273,6 +1311,11 @@ public:
             {
                 auto* e = snaps->createNewChildElement("Snap");
                 e->setAttribute("i", i);
+                e->setAttribute("fade", snapSettings[(size_t) i].fadeSeconds);
+                juce::StringArray sc;
+                for (int k : snapSettings[(size_t) i].scope)
+                    sc.add(juce::String(k));
+                e->setAttribute("scope", sc.joinIntoString(","));
                 e->addChildElement(new juce::XmlElement(*snapshots[(size_t) i]));
             }
         return root;
@@ -1295,13 +1338,23 @@ public:
 
         for (auto& snap : snapshots)
             snap.reset();
+        for (auto& ss : snapSettings)
+            ss = {};
 
         if (auto* snaps = xml->getChildByName("Snapshots"))
             for (auto* e : snaps->getChildWithTagNameIterator("Snap"))
             {
                 const int i = e->getIntAttribute("i", -1);
                 if (i >= 0 && i < kNumSnapshots && e->getFirstChildElement() != nullptr)
+                {
                     snapshots[(size_t) i] = toSession(*e->getFirstChildElement());
+                    SnapSettings ss;
+                    ss.fadeSeconds = e->getDoubleAttribute("fade", 0.0);
+                    for (auto& tok : juce::StringArray::fromTokens(e->getStringAttribute("scope"), ",", ""))
+                        if (tok.trim().isNotEmpty())
+                            ss.scope.push_back(tok.getIntValue());
+                    snapSettings[(size_t) i] = ss;
+                }
             }
 
         currentSnapshot = hasSnapshot(xml->getIntAttribute("snap", -1)) ? xml->getIntAttribute("snap", -1) : -1;
@@ -1516,6 +1569,123 @@ private:
         graph.removeNode(r.eqNode->nodeID);
         graph.removeNode(r.faderNode->nodeID);
         racks.erase(racks.begin() + i);
+    }
+
+    // True when the rack holds the same plugins, in the same order, as a rack stored in a snapshot.
+    bool rackMatches(const Rack& r, const juce::XmlElement& re) const
+    {
+        std::vector<juce::XmlElement*> slotEls;
+        for (auto* sl : re.getChildWithTagNameIterator("Slot"))
+            slotEls.push_back(sl);
+        if (slotEls.size() != r.slots.size())
+            return false;
+        for (size_t m = 0; m < slotEls.size(); ++m)
+        {
+            juce::PluginDescription d;
+            auto* dx = slotEls[m]->getFirstChildElement();
+            if (dx == nullptr || ! d.loadFromXml(*dx)
+                || d.createIdentifierString() != r.slots[m].desc.createIdentifierString())
+                return false;
+        }
+        return true;
+    }
+
+    // Puts one rack into the state stored in a snapshot. Plugin settings switch at once; the rack's
+    // level and mute glide over `fadeSeconds` so the change does not click.
+    void recallRack(Rack& r, const juce::XmlElement& re, double fadeSeconds)
+    {
+        const bool wasMuted = r.mute;
+        const float wasGain = faderOf(r).gain.load();
+        const bool toMuted = re.getBoolAttribute("mute");
+        const float toGain = (float) re.getDoubleAttribute("gain", 1.0);
+
+        applyRackSettings(r, re);
+
+        size_t m = 0;
+        for (auto* se : re.getChildWithTagNameIterator("Slot"))
+        {
+            if (m >= r.slots.size()) break;
+            juce::MemoryBlock mb;
+            mb.fromBase64Encoding(se->getStringAttribute("state"));
+            if (mb.getSize() > 0)
+                r.slots[m].node->getProcessor()->setStateInformation(mb.getData(), (int) mb.getSize());
+            r.slots[m].node->setBypassed(se->getBoolAttribute("bypass"));
+            ++m;
+        }
+
+        const float from = wasMuted ? 0.0f : wasGain;
+        const float to = toMuted ? 0.0f : toGain;
+        if (fadeSeconds <= 0.0 || std::abs(from - to) < 1.0e-4f)
+            return;                                   // instant: applyRackSettings already did it
+
+        // Glide: the rack stays unmuted while its level moves; the final mute and level are set at the end.
+        r.mute = false;
+        faderOf(r).gain.store(from);
+        for (auto& f : fades)
+            if (f.rackId == r.id)
+                f.done = true;
+        fades.push_back({ r.id, from, to, toGain, toMuted, juce::Time::getMillisecondCounterHiRes(),
+                          fadeSeconds * 1000.0, false });
+        if (! fadeTimer.isTimerRunning())
+            fadeTimer.startTimer(10);
+    }
+
+    struct Fade
+    {
+        juce::uint32 rackId;
+        float from, to, finalGain;
+        bool finalMute;
+        double startMs, durationMs;
+        bool done;
+    };
+
+    struct FadeTimer : private juce::Timer
+    {
+        explicit FadeTimer(RackEngine& e) : engine(e) {}
+        void startTimer(int ms) { juce::Timer::startTimer(ms); }
+        void stopTimer() { juce::Timer::stopTimer(); }
+        bool isTimerRunning() const { return juce::Timer::isTimerRunning(); }
+        void timerCallback() override { engine.stepFades(); }
+        RackEngine& engine;
+    };
+
+    void stepFades()
+    {
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        bool any = false;
+
+        for (auto& f : fades)
+        {
+            if (f.done) continue;
+            Rack* r = nullptr;
+            for (auto& rk : racks)
+                if (rk->id == f.rackId) r = rk.get();
+            if (r == nullptr) { f.done = true; continue; }
+
+            const double t = f.durationMs > 0.0 ? juce::jlimit(0.0, 1.0, (now - f.startMs) / f.durationMs) : 1.0;
+            if (t >= 1.0)
+            {
+                r->mute = f.finalMute;
+                faderOf(*r).gain.store(f.finalGain);
+                f.done = true;
+                any = true;
+                continue;
+            }
+
+            // Move in decibels so the fade sounds even; silence is treated as -80 dB.
+            const float a = juce::Decibels::gainToDecibels(f.from, -80.0f);
+            const float b = juce::Decibels::gainToDecibels(f.to, -80.0f);
+            const float db = a + (b - a) * (float) t;
+            faderOf(*r).gain.store(db <= -79.9f ? 0.0f : juce::Decibels::decibelsToGain(db));
+        }
+
+        fades.erase(std::remove_if(fades.begin(), fades.end(), [](const Fade& f) { return f.done; }), fades.end());
+        applyMuteSolo();
+
+        if (++fadeTicks % 10 == 0 || any)
+            notify();                                   // keep the faders on screen following along
+        if (fades.empty())
+            fadeTimer.stopTimer();
     }
 
     void applyMuteSolo()
@@ -1925,6 +2095,10 @@ private:
     unsigned int loadGeneration = 0;
 
     std::array<std::shared_ptr<juce::XmlElement>, kNumSnapshots> snapshots;
+    std::array<SnapSettings, kNumSnapshots> snapSettings;
+    std::vector<Fade> fades;
+    FadeTimer fadeTimer { *this };
+    int fadeTicks = 0;
     int currentSnapshot = -1;
     juce::String suspectAtStartup;
     std::map<juce::uint32, std::unique_ptr<PluginWindow>> windows;
