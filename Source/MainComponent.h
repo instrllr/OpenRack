@@ -1960,6 +1960,8 @@ class MainComponent : public juce::Component,
                       public juce::DragAndDropContainer,
                       public juce::DragAndDropTarget,
                       public juce::FileDragAndDropTarget,
+                      public juce::MenuBarModel,
+                      public juce::ApplicationCommandTarget,
                       private juce::ChangeListener,
                       private juce::Timer
 {
@@ -2210,6 +2212,18 @@ public:
         soundBtn.setButtonText("Soundcheck");
         soundBtn.setTooltip("Virtual soundcheck: record the inputs, or play a recording through the racks without the band");
         soundBtn.onClick = [this] { toggleSoundcheck(); };
+
+       #if JUCE_MAC
+        // The Mac menu bar: Settings... (Cmd+,) in the OpenRack menu, plus Settings and View menus.
+        if (engine.ownsAudioDevice())
+        {
+            commandManager.registerAllCommandsForTarget(this);
+            commandManager.setFirstCommandTarget(this);
+            setApplicationCommandManagerToWatch(&commandManager);
+            appleExtra.addCommandItem(&commandManager, cmdSettings);
+            juce::MenuBarModel::setMacMainMenu(this, &appleExtra);
+        }
+       #endif
         addChildComponent(patchPanel);
         addChildComponent(midiPanel);
 
@@ -2305,6 +2319,9 @@ public:
 
     ~MainComponent() override
     {
+       #if JUCE_MAC
+        juce::MenuBarModel::setMacMainMenu(nullptr);
+       #endif
         stopTimer();
         if (engine.ownsAudioDevice())
             lockFile.deleteFile();      // a clean exit: nothing to recover next time
@@ -3380,6 +3397,97 @@ private:
         repaint();
     }
 
+    //--------------------------------------------------------------------------
+    // Menu bar (macOS) and its commands
+    enum Cmd { cmdSettings = 0x7001, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
+               cmdViewRack, cmdViewOverview, cmdViewShows, cmdViewPatch, cmdViewSoundcheck };
+
+    juce::StringArray getMenuBarNames() override { return { "Settings", "View" }; }
+
+    juce::PopupMenu getMenuForIndex(int index, const juce::String&) override
+    {
+        juce::PopupMenu m;
+        if (index == 0)
+        {
+            m.addCommandItem(&commandManager, cmdAudio);
+            m.addCommandItem(&commandManager, cmdMidi);
+            m.addCommandItem(&commandManager, cmdInputs);
+            m.addSeparator();
+            m.addCommandItem(&commandManager, cmdScan);
+            m.addCommandItem(&commandManager, cmdHot);
+        }
+        else
+        {
+            m.addCommandItem(&commandManager, cmdViewRack);
+            m.addCommandItem(&commandManager, cmdViewOverview);
+            m.addCommandItem(&commandManager, cmdViewShows);
+            m.addCommandItem(&commandManager, cmdViewPatch);
+            m.addCommandItem(&commandManager, cmdViewSoundcheck);
+        }
+        return m;
+    }
+
+    void menuItemSelected(int, int) override {}
+
+    ApplicationCommandTarget* getNextCommandTarget() override { return nullptr; }
+
+    void getAllCommands(juce::Array<juce::CommandID>& c) override
+    {
+        c.addArray({ cmdSettings, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
+                     cmdViewRack, cmdViewOverview, cmdViewShows, cmdViewPatch, cmdViewSoundcheck });
+    }
+
+    void getCommandInfo(juce::CommandID id, juce::ApplicationCommandInfo& info) override
+    {
+        const auto mod = juce::ModifierKeys::commandModifier;
+        switch (id)
+        {
+            case cmdSettings:      info.setInfo("Settings...", "Audio device, sample rate and buffer size", "Settings", 0);
+                                   info.addDefaultKeypress(',', mod); break;
+            case cmdAudio:         info.setInfo("Audio Settings...", "Audio device, sample rate and buffer size", "Settings", 0); break;
+            case cmdScan:          info.setInfo("Scan Plugins...", "Find the plugins installed on this computer", "Settings", 0); break;
+            case cmdHot:           info.setInfo("Hot Plugins...", "Pinned and most-used plugins", "Settings", 0); break;
+            case cmdMidi:          info.setInfo("MIDI Control...", "MIDI controllers and mappings", "Settings", 0); break;
+            case cmdInputs:        info.setInfo("Inputs...", "Input mixer", "Settings", 0); break;
+            case cmdViewRack:      info.setInfo("Rack", "Back to the rack", "View", 0);       info.addDefaultKeypress('1', mod); break;
+            case cmdViewOverview:  info.setInfo("Overview", "All racks as strips", "View", 0); info.addDefaultKeypress('2', mod); break;
+            case cmdViewShows:     info.setInfo("Shows", "Shows and snapshots", "View", 0);  info.addDefaultKeypress('3', mod); break;
+            case cmdViewPatch:     info.setInfo("Patch", "Inputs and outputs", "View", 0);   info.addDefaultKeypress('4', mod); break;
+            case cmdViewSoundcheck:info.setInfo("Soundcheck", "Record and play back takes", "View", 0); info.addDefaultKeypress('5', mod); break;
+            default: break;
+        }
+    }
+
+    bool perform(const InvocationInfo& info) override
+    {
+        switch (info.commandID)
+        {
+            case cmdSettings:
+            case cmdAudio:          if (engine.ownsAudioDevice()) showAudioSettings(); return true;
+            case cmdScan:           showScanner(); return true;
+            case cmdHot:            showHotMenu(); return true;
+            case cmdMidi:           if (! midiPanel.isVisible()) toggleMidi(); return true;
+            case cmdInputs:         if (! inputsPanel.isVisible()) toggleInputs(); return true;
+            case cmdViewRack:       showRackPage(); return true;
+            case cmdViewOverview:   if (! overviewPanel.isVisible()) toggleOverview(); return true;
+            case cmdViewShows:      if (! showsPanel.isVisible()) toggleShows(); return true;
+            case cmdViewPatch:      if (! patchPanel.isVisible()) togglePatch(); return true;
+            case cmdViewSoundcheck: if (! soundPanel.isVisible()) toggleSoundcheck(); return true;
+            default: return false;
+        }
+    }
+
+    // Closes whichever page is open and goes back to the rack.
+    void showRackPage()
+    {
+        if (overviewPanel.isVisible()) toggleOverview();
+        if (soundPanel.isVisible())    toggleSoundcheck();
+        if (patchPanel.isVisible())    togglePatch();
+        if (midiPanel.isVisible())     toggleMidi();
+        if (showsPanel.isVisible())    toggleShows();
+        if (inputsPanel.isVisible())   toggleInputs();
+    }
+
     void toggleOverview()
     {
         const bool show = ! overviewPanel.isVisible();
@@ -4450,6 +4558,8 @@ private:
     juce::ComboBox categoryBox;
     juce::String categoryFilter;
     juce::TextButton setupBtn;
+    juce::ApplicationCommandManager commandManager;
+    juce::PopupMenu appleExtra;
     juce::TextButton scanBtn, audioBtn, hotBtn, loadBtn, bypassAllBtn, clearBtn, inputsBtn, addRackBtn, removeRackBtn, eqBtn, patchBtn, groupsBtn, midiBtn;
     std::array<SnapButton, kNumSnapshots> snapBtns;
     juce::Label snapLabel;
