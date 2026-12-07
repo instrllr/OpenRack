@@ -382,12 +382,31 @@ class InlineEditorHost : public juce::Component,
 public:
     std::function<void()> onBack;
     std::function<void()> onDoesNotFit;            // the plugin is bigger than the room it has
+    std::function<void(bool)> onSwitchAB;          // true = go to side B
+    std::function<void()> onCopyAB;
 
     InlineEditorHost()
     {
         backBtn.setButtonText("Close editor");
         backBtn.onClick = [this] { if (onBack) onBack(); };
         addAndMakeVisible(backBtn);
+
+        abA.setButtonText("A");
+        abB.setButtonText("B");
+        copyBtn.setButtonText("Copy to B");
+        for (auto* b : { &abA, &abB })
+        {
+            b->setClickingTogglesState(false);
+            b->setColour(juce::TextButton::buttonOnColourId, Theme::accent());
+            addAndMakeVisible(b);
+        }
+        abA.setTooltip("Settings A. Switch to B, change things, and flip between them to compare.");
+        abB.setTooltip("Settings B (starts as a copy of A the first time you switch).");
+        copyBtn.setTooltip("Make the other side the same as this one");
+        abA.onClick = [this] { if (onSwitchAB) onSwitchAB(false); };
+        abB.onClick = [this] { if (onSwitchAB) onSwitchAB(true); };
+        copyBtn.onClick = [this] { if (onCopyAB) onCopyAB(); };
+        addAndMakeVisible(copyBtn);
 
         title.setFont(juce::Font(juce::FontOptions(15.0f, juce::Font::bold)));
         title.setColour(juce::Label::textColourId, Theme::text());
@@ -401,6 +420,13 @@ public:
     ~InlineEditorHost() override { clear(); }
 
     std::function<void()> onImageChanged;
+
+    void setAB(bool onB)
+    {
+        abA.setToggleState(! onB, juce::dontSendNotification);
+        abB.setToggleState(onB, juce::dontSendNotification);
+        copyBtn.setButtonText(onB ? "Copy to A" : "Copy to B");
+    }
 
     void show(juce::AudioProcessor& p, const juce::String& name, const juce::String& imageId = {})
     {
@@ -467,6 +493,11 @@ public:
         auto r = getLocalBounds().reduced(10, 8);
         auto top = r.removeFromTop(30);
         backBtn.setBounds(top.removeFromRight(110));
+        top.removeFromRight(10);
+        copyBtn.setBounds(top.removeFromRight(86).reduced(0, 1));
+        top.removeFromRight(4);
+        abB.setBounds(top.removeFromRight(34).reduced(0, 1));
+        abA.setBounds(top.removeFromRight(34).reduced(0, 1));
         title.setBounds(top.reduced(4, 0));
         r.removeFromTop(6);
         viewport.setBounds(r);
@@ -504,7 +535,7 @@ private:
         }
     }
 
-    juce::TextButton backBtn;
+    juce::TextButton backBtn, abA, abB, copyBtn;
     juce::Label title;
     juce::Viewport viewport;
     juce::Component holder;
@@ -2309,6 +2340,16 @@ public:
         addChildComponent(editorHost);
         editorHost.onBack = [this] { closeInlineEditor(true); };
         editorHost.onImageChanged = [this] { rackList.repaint(); };
+        editorHost.onSwitchAB = [this](bool toB)
+        {
+            const int row = inlineRowIndex();
+            if (row >= 0) { engine.switchAB(row, toB); editorHost.setAB(engine.isSlotOnB(row)); }
+        };
+        editorHost.onCopyAB = [this]
+        {
+            const int row = inlineRowIndex();
+            if (row >= 0) engine.copyToOtherSide(row);
+        };
         editorHost.onDoesNotFit = [this]
         {
             juce::Component::SafePointer<MainComponent> safe(this);
@@ -4396,6 +4437,7 @@ private:
         editorHost.setVisible(true);
         resized();                                  // makes room: the chain moves left, the plugin goes in the middle
         editorHost.show(*slot.node->getProcessor(), slot.desc.name, slot.desc.createIdentifierString());
+        editorHost.setAB(engine.isSlotOnB(row));
         resized();
         ensureEditorFits();
         repaint();

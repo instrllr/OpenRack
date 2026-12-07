@@ -176,11 +176,20 @@ public:
         std::function<void(juce::AudioProcessor*, int)> callback;
     };
 
+    // A/B compare: the settings of the side that is not active are kept here.
+    struct ABState
+    {
+        juce::MemoryBlock other;
+        bool onB = false;
+        bool has = false;
+    };
+
     struct Slot
     {
         juce::AudioProcessorGraph::Node::Ptr node;
         juce::PluginDescription desc;
         std::shared_ptr<ParamWatcher> watcher;
+        std::shared_ptr<ABState> ab;
     };
 
     // One stereo input bus of the plugin version, with its own mixer strip.
@@ -1142,6 +1151,48 @@ public:
         r.slots.insert(r.slots.begin() + to, s);
         recordMove(r.id, from, to);
         rebuildConnections();
+        notify();
+    }
+
+    // A/B compare for a plugin of the selected rack. The first switch gives side B a copy of the
+    // current settings; change them freely, then flip between the two to hear the difference.
+    bool isSlotOnB(int i) const
+    {
+        return i >= 0 && i < getNumSlots() && cur().slots[(size_t) i].ab != nullptr && cur().slots[(size_t) i].ab->onB;
+    }
+
+    void switchAB(int i, bool toB)
+    {
+        if (i < 0 || i >= getNumSlots()) return;
+        auto& sl = cur().slots[(size_t) i];
+        if (sl.ab == nullptr)
+            sl.ab = std::make_shared<ABState>();
+        if (sl.ab->onB == toB) return;
+
+        auto* proc = sl.node->getProcessor();
+        juce::MemoryBlock live;
+        proc->getStateInformation(live);
+        if (! sl.ab->has)
+        {
+            sl.ab->other = live;                 // first use: the other side starts as a copy
+            sl.ab->has = true;
+        }
+        std::swap(live, sl.ab->other);           // `live` now holds the settings to load
+        if (live.getSize() > 0)
+            proc->setStateInformation(live.getData(), (int) live.getSize());
+        sl.ab->onB = toB;
+        notify();
+    }
+
+    // Makes the other side identical to the one you are on.
+    void copyToOtherSide(int i)
+    {
+        if (i < 0 || i >= getNumSlots()) return;
+        auto& sl = cur().slots[(size_t) i];
+        if (sl.ab == nullptr)
+            sl.ab = std::make_shared<ABState>();
+        sl.node->getProcessor()->getStateInformation(sl.ab->other);
+        sl.ab->has = true;
         notify();
     }
 
