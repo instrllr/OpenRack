@@ -2195,6 +2195,12 @@ public:
         addChildComponent(inputsPanel);
         addChildComponent(showsPanel);
         addChildComponent(soundPanel);
+        addAndMakeVisible(undoBtn);
+        addAndMakeVisible(redoBtn);
+        undoBtn.setButtonText("Undo");
+        redoBtn.setButtonText("Redo");
+        undoBtn.onClick = [this] { engine.undo(); };
+        redoBtn.onClick = [this] { engine.redo(); };
         addChildComponent(overviewPanel);
         addAndMakeVisible(overviewBtn);
         overviewBtn.setButtonText("Overview");
@@ -2213,12 +2219,16 @@ public:
         soundBtn.setTooltip("Virtual soundcheck: record the inputs, or play a recording through the racks without the band");
         soundBtn.onClick = [this] { toggleSoundcheck(); };
 
-       #if JUCE_MAC
-        // The Mac menu bar: Settings... (Cmd+,) in the OpenRack menu, plus Settings and View menus.
         if (engine.ownsAudioDevice())
         {
             commandManager.registerAllCommandsForTarget(this);
             commandManager.setFirstCommandTarget(this);
+        }
+
+       #if JUCE_MAC
+        // The Mac menu bar: Settings... (Cmd+,) in the OpenRack menu, plus Edit, Settings and View menus.
+        if (engine.ownsAudioDevice())
+        {
             setApplicationCommandManagerToWatch(&commandManager);
             appleExtra.addCommandItem(&commandManager, cmdSettings);
             juce::MenuBarModel::setMacMainMenu(this, &appleExtra);
@@ -2318,8 +2328,23 @@ public:
         checkLastSession();
     }
 
+    // Ctrl/Cmd+Z and the other shortcuts also work off the Mac, where there is no menu bar to carry them.
+    void parentHierarchyChanged() override
+    {
+        if (engine.ownsAudioDevice())
+            if (auto* top = getTopLevelComponent())
+                if (top != lastTop)
+                {
+                    if (lastTop != nullptr) lastTop->removeKeyListener(commandManager.getKeyMappings());
+                    top->addKeyListener(commandManager.getKeyMappings());
+                    lastTop = top;
+                }
+    }
+
     ~MainComponent() override
     {
+        if (lastTop != nullptr)
+            lastTop->removeKeyListener(commandManager.getKeyMappings());
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu(nullptr);
        #endif
@@ -2592,6 +2617,10 @@ public:
         actions.removeFromLeft(6);
         eqBtn.setBounds(actions.removeFromLeft(44).reduced(0, 2));
         actions.removeFromLeft(10);
+        redoBtn.setBounds(actions.removeFromRight(42).reduced(0, 2));
+        actions.removeFromRight(3);
+        undoBtn.setBounds(actions.removeFromRight(42).reduced(0, 2));
+        actions.removeFromRight(8);
         snapLabel.setBounds(actions.removeFromLeft(40));
         const int snapW = juce::jlimit(16, 32, actions.getWidth() / kNumSnapshots - 3);
         for (auto& b : snapBtns)
@@ -3400,15 +3429,20 @@ private:
 
     //--------------------------------------------------------------------------
     // Menu bar (macOS) and its commands
-    enum Cmd { cmdSettings = 0x7001, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
+    enum Cmd { cmdUndo = 0x6ff0, cmdRedo, cmdSettings = 0x7001, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
                cmdViewRack, cmdViewOverview, cmdViewShows, cmdViewPatch, cmdViewSoundcheck };
 
-    juce::StringArray getMenuBarNames() override { return { "Settings", "View" }; }
+    juce::StringArray getMenuBarNames() override { return { "Edit", "Settings", "View" }; }
 
     juce::PopupMenu getMenuForIndex(int index, const juce::String&) override
     {
         juce::PopupMenu m;
         if (index == 0)
+        {
+            m.addCommandItem(&commandManager, cmdUndo);
+            m.addCommandItem(&commandManager, cmdRedo);
+        }
+        else if (index == 1)
         {
             m.addCommandItem(&commandManager, cmdAudio);
             m.addCommandItem(&commandManager, cmdMidi);
@@ -3434,7 +3468,7 @@ private:
 
     void getAllCommands(juce::Array<juce::CommandID>& c) override
     {
-        c.addArray({ cmdSettings, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
+        c.addArray({ cmdUndo, cmdRedo, cmdSettings, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
                      cmdViewRack, cmdViewOverview, cmdViewShows, cmdViewPatch, cmdViewSoundcheck });
     }
 
@@ -3443,6 +3477,16 @@ private:
         const auto mod = juce::ModifierKeys::commandModifier;
         switch (id)
         {
+            case cmdUndo:
+                info.setInfo(engine.canUndo() ? "Undo " + engine.getUndoLabel() : juce::String("Undo"), "Undo the last change", "Edit", 0);
+                info.addDefaultKeypress('z', mod);
+                info.setActive(engine.canUndo());
+                break;
+            case cmdRedo:
+                info.setInfo(engine.canRedo() ? "Redo " + engine.getRedoLabel() : juce::String("Redo"), "Redo the change", "Edit", 0);
+                info.addDefaultKeypress('z', mod | juce::ModifierKeys::shiftModifier);
+                info.setActive(engine.canRedo());
+                break;
             case cmdSettings:      info.setInfo("Settings...", "Audio device, sample rate and buffer size", "Settings", 0);
                                    info.addDefaultKeypress(',', mod); break;
             case cmdAudio:         info.setInfo("Audio Settings...", "Audio device, sample rate and buffer size", "Settings", 0); break;
@@ -3463,6 +3507,8 @@ private:
     {
         switch (info.commandID)
         {
+            case cmdUndo:           engine.undo(); return true;
+            case cmdRedo:           engine.redo(); return true;
             case cmdSettings:
             case cmdAudio:          if (engine.ownsAudioDevice()) showAudioSettings(); return true;
             case cmdScan:           showScanner(); return true;
@@ -4129,6 +4175,11 @@ private:
         syncFaders();
         if (overviewPanel.isVisible())
             overviewPanel.sync();
+        undoBtn.setEnabled(engine.canUndo());
+        redoBtn.setEnabled(engine.canRedo());
+        undoBtn.setTooltip(engine.canUndo() ? "Undo: " + engine.getUndoLabel() : juce::String("Nothing to undo"));
+        redoBtn.setTooltip(engine.canRedo() ? "Redo: " + engine.getRedoLabel() : juce::String("Nothing to redo"));
+        commandManager.commandStatusChanged();
         tempoSlider.setValue(engine.getTempo(), juce::dontSendNotification);
         rebuildFilter();
         rackList.updateContent();
@@ -4600,8 +4651,9 @@ private:
     juce::TextEditor searchBox;
     juce::ComboBox categoryBox;
     juce::String categoryFilter;
-    juce::TextButton setupBtn;
+    juce::TextButton setupBtn, undoBtn, redoBtn;
     juce::ApplicationCommandManager commandManager;
+    juce::Component* lastTop = nullptr;
     juce::PopupMenu appleExtra;
     juce::TextButton scanBtn, audioBtn, hotBtn, loadBtn, bypassAllBtn, clearBtn, inputsBtn, addRackBtn, removeRackBtn, eqBtn, patchBtn, groupsBtn, midiBtn;
     std::array<SnapButton, kNumSnapshots> snapBtns;
