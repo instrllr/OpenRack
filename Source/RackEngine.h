@@ -1323,6 +1323,7 @@ public:
     //--------------------------------------------------------------------------
     // Session state: every rack (plugins, settings, bypass, patching, fader), the
     // input mixer and the snapshots.
+    struct Rack;
     std::unique_ptr<juce::XmlElement> createRackElement(const Rack& rk) const
     {
         const Rack* r = &rk;
