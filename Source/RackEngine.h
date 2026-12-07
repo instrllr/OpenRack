@@ -697,6 +697,39 @@ public:
     ChannelEq* getEq(int i) { return valid(i) ? &eqOf(*racks[(size_t) i]) : nullptr; }
     void markDirty() { if (onDirty) onDirty(); }
 
+    //--------------------------------------------------------------------------
+    // Undo / redo of everything that shapes the rack: plugins added, removed, moved and bypassed; racks
+    // added, removed, renamed and patched; levels, mutes and solos. (Settings inside a plugin are the
+    // plugin's own business and are not part of this history.)
+    bool canUndo() const { return undoPos > 0 && ! historyBusy; }
+    bool canRedo() const { return undoPos < (int) history.size() && ! historyBusy; }
+    juce::String getUndoLabel() const { return undoPos > 0 ? history[(size_t) undoPos - 1].label : juce::String(); }
+    juce::String getRedoLabel() const { return undoPos < (int) history.size() ? history[(size_t) undoPos].label : juce::String(); }
+
+    void undo()
+    {
+        if (! canUndo()) return;
+        ++replaying;
+        history[(size_t) --undoPos].undo();
+        --replaying;
+        notify();
+    }
+
+    void redo()
+    {
+        if (! canRedo()) return;
+        ++replaying;
+        history[(size_t) undoPos++].redo();
+        --replaying;
+        notify();
+    }
+
+    void clearHistory()
+    {
+        history.clear();
+        undoPos = 0;
+    }
+
     void selectRack(int i)
     {
         if (i < 0 || i >= getNumRacks() || i == selected) return;
@@ -714,6 +747,12 @@ public:
         selected = idx;
         rebuildConnections();
         applyMuteSolo();
+
+        const auto rackId = racks.back()->id;
+        auto el = std::shared_ptr<juce::XmlElement>(createRackElement(*racks.back()).release());
+        pushHistory("Add rack",
+                    [this, rackId] { removeRackById(rackId); },
+                    [this, rackId, el, idx] { restoreRack(rackId, el, idx, {}); });
         notify();
         return true;
     }
@@ -721,6 +760,12 @@ public:
     void removeRack(int i)
     {
         if (getNumRacks() <= 1 || i < 0 || i >= getNumRacks()) return;
+
+        const auto rackId = racks[(size_t) i]->id;
+        auto el = std::shared_ptr<juce::XmlElement>(createRackElement(*racks[(size_t) i]).release());
+        pushHistory("Remove rack",
+                    [this, rackId, el, i] { restoreRack(rackId, el, i, {}); },
+                    [this, rackId] { removeRackById(rackId); });
         destroyRack(i);
         if (selected >= getNumRacks()) selected = getNumRacks() - 1;
         else if (i < selected) --selected;
@@ -801,7 +846,10 @@ public:
     void setRackGroup(int i, juce::uint32 groupId)
     {
         if (! valid(i)) return;
+        const auto oldG = racks[(size_t) i]->groupId;
         racks[(size_t) i]->groupId = groupExists(groupId) ? groupId : 0;
+        recordValue<int>("Change group", racks[(size_t) i]->id, (int) oldG, (int) racks[(size_t) i]->groupId,
+                         [this](int k, int v) { setRackGroup(k, (juce::uint32) v); });
         notify();
     }
 
@@ -816,14 +864,20 @@ public:
     void renameRack(int i, const juce::String& name)
     {
         if (! valid(i)) return;
+        const auto old = racks[(size_t) i]->name;
         racks[(size_t) i]->name = name.trim().isEmpty() ? "Rack " + juce::String(i + 1) : name.trim();
+        recordValue<juce::String>("Rename rack", racks[(size_t) i]->id, old, racks[(size_t) i]->name,
+                                  [this](int k, juce::String v) { renameRack(k, v); });
         notify();
     }
 
     void setRackInputPair(int i, int pair)
     {
         if (! valid(i)) return;
+        const int old = racks[(size_t) i]->inPair;
         racks[(size_t) i]->inPair = (pair >= 0 && pair < kMaxInputBuses) ? pair : -1;
+        recordValue<int>("Change rack input", racks[(size_t) i]->id, old, racks[(size_t) i]->inPair,
+                         [this](int k, int v) { setRackInputPair(k, v); });
         rebuildConnections();
         notify();
     }
@@ -831,17 +885,49 @@ public:
     void setRackOutputPair(int i, int pair)
     {
         if (! valid(i)) return;
+        const int old = racks[(size_t) i]->outPair;
         racks[(size_t) i]->outPair = (pair >= 0 && pair < kMaxInputBuses) ? pair : -1;
+        recordValue<int>("Change rack output", racks[(size_t) i]->id, old, racks[(size_t) i]->outPair,
+                         [this](int k, int v) { setRackOutputPair(k, v); });
         rebuildConnections();
         notify();
     }
 
-    void setRackGain(int i, float g) { if (valid(i)) faderOf(*racks[(size_t) i]).gain.store(g); }
+    void setRackGain(int i, float g)
+    {
+        if (! valid(i)) return;
+        auto& f = faderOf(*racks[(size_t) i]);
+
+        if (replaying == 0)
+        {
+            // A drag of the fader is one undo step: further moves within a second extend the same entry.
+            const auto now = juce::Time::getMillisecondCounterHiRes();
+            const auto id = racks[(size_t) i]->id;
+            if (gainEdit.rackId == id && now - gainEdit.timeMs < 1000.0 && gainEdit.newValue != nullptr
+                && undoPos > 0 && undoPos == (int) history.size() && undoPos == gainEdit.historyIndex)
+                *gainEdit.newValue = g;
+            else
+            {
+                const float old = f.gain.load();
+                auto nv = std::make_shared<float>(g);
+                pushHistory("Change level",
+                            [this, id, old] { const int k = indexOfRack(id); if (k >= 0) setRackGain(k, old); },
+                            [this, id, nv] { const int k = indexOfRack(id); if (k >= 0) setRackGain(k, *nv); });
+                gainEdit = { id, nv, undoPos };
+            }
+            gainEdit.timeMs = now;
+        }
+        f.gain.store(g);
+    }
 
     void setRackMute(int i, bool b)
     {
         if (! valid(i)) return;
+        const bool old = racks[(size_t) i]->mute;
         racks[(size_t) i]->mute = b;
+        if (old != b)
+            recordValue<bool>(b ? "Mute rack" : "Unmute rack", racks[(size_t) i]->id, old, b,
+                              [this](int k, bool v) { setRackMute(k, v); });
         applyMuteSolo();
         if (onChanged) onChanged();
     }
@@ -849,7 +935,11 @@ public:
     void setRackSolo(int i, bool b)
     {
         if (! valid(i)) return;
+        const bool old = racks[(size_t) i]->solo;
         racks[(size_t) i]->solo = b;
+        if (old != b)
+            recordValue<bool>(b ? "Solo rack" : "Unsolo rack", racks[(size_t) i]->id, old, b,
+                              [this](int k, bool v) { setRackSolo(k, v); });
         applyMuteSolo();
         if (onChanged) onChanged();
     }
@@ -893,6 +983,7 @@ public:
     void setRackPluginsBypassed(int i, bool b)
     {
         if (! valid(i)) return;
+        recordBypassAll(*racks[(size_t) i], b);
         for (auto& sl : racks[(size_t) i]->slots)
             sl.node->setBypassed(b);
         notify();
@@ -959,6 +1050,12 @@ public:
     {
         auto& r = cur();
         if (i < 0 || i >= (int) r.slots.size()) return;
+
+        auto box = std::make_shared<SlotBox>();
+        box->desc = r.slots[(size_t) i].desc;
+        const auto rackId = r.id;
+        pushSlotEntry("Remove plugin", rackId, i, box, false);
+        captureSlot(r, i, *box);
         removeSlotFrom(r, i);
         rebuildConnections();
         notify();
@@ -970,6 +1067,7 @@ public:
         int j = i + delta;
         if (i < 0 || j < 0 || i >= (int) r.slots.size() || j >= (int) r.slots.size()) return;
         std::swap(r.slots[(size_t) i], r.slots[(size_t) j]);
+        recordMove(r.id, i, j);
         rebuildConnections();
         notify();
     }
@@ -987,6 +1085,7 @@ public:
         auto s = r.slots[(size_t) from];
         r.slots.erase(r.slots.begin() + from);
         r.slots.insert(r.slots.begin() + to, s);
+        recordMove(r.id, from, to);
         rebuildConnections();
         notify();
     }
@@ -995,13 +1094,22 @@ public:
     {
         if (i >= 0 && i < getNumSlots())
         {
+            const bool old = cur().slots[(size_t) i].node->isBypassed();
             cur().slots[(size_t) i].node->setBypassed(b);
+            if (old != b)
+            {
+                const auto id = cur().id;
+                pushHistory(b ? "Bypass plugin" : "Enable plugin",
+                            [this, id, i, old] { setSlotBypass(id, i, old); },
+                            [this, id, i, b] { setSlotBypass(id, i, b); });
+            }
             notify();
         }
     }
 
     void setAllBypassed(bool b)
     {
+        recordBypassAll(cur(), b);
         for (auto& s : cur().slots)
             s.node->setBypassed(b);
         notify();
@@ -1130,6 +1238,7 @@ public:
 
         auto xml = snapshots[(size_t) i];
         currentSnapshot = i;
+        clearHistory();            // a recall changes too much to step back through
 
         // Same racks with the same plugins in the same order? Then only settings change.
         std::vector<juce::XmlElement*> rackEls;
@@ -1214,6 +1323,34 @@ public:
     //--------------------------------------------------------------------------
     // Session state: every rack (plugins, settings, bypass, patching, fader), the
     // input mixer and the snapshots.
+    std::unique_ptr<juce::XmlElement> createRackElement(const Rack& rk) const
+    {
+        const Rack* r = &rk;
+        auto re = std::make_unique<juce::XmlElement>("Rack");
+        re->setAttribute("name", r->name);
+        re->setAttribute("group", (int) r->groupId);
+        if (r->colour != 0)
+            re->setAttribute("color", juce::String::toHexString((int) r->colour));
+        re->setAttribute("in", r->inPair);
+        re->setAttribute("out", r->outPair);
+        re->setAttribute("gain", (double) faderOf(*r).gain.load());
+        re->setAttribute("mute", r->mute);
+        re->setAttribute("solo", r->solo);
+        re->addChildElement(eqOf(*r).createXml().release());
+
+        for (auto& sl : r->slots)
+        {
+            auto* e = re->createNewChildElement("Slot");
+            e->addChildElement(sl.desc.createXml().release());
+            e->setAttribute("bypass", sl.node->isBypassed());
+
+            juce::MemoryBlock mb;
+            sl.node->getProcessor()->getStateInformation(mb);
+            e->setAttribute("state", mb.toBase64Encoding());
+        }
+        return re;
+    }
+
     std::unique_ptr<juce::XmlElement> createCoreXml() const
     {
         auto root = std::make_unique<juce::XmlElement>("Session");
@@ -1259,30 +1396,7 @@ public:
         }
 
         for (auto& r : racks)
-        {
-            auto* re = root->createNewChildElement("Rack");
-            re->setAttribute("name", r->name);
-            re->setAttribute("group", (int) r->groupId);
-            if (r->colour != 0)
-                re->setAttribute("color", juce::String::toHexString((int) r->colour));
-            re->setAttribute("in", r->inPair);
-            re->setAttribute("out", r->outPair);
-            re->setAttribute("gain", (double) faderOf(*r).gain.load());
-            re->setAttribute("mute", r->mute);
-            re->setAttribute("solo", r->solo);
-            re->addChildElement(eqOf(*r).createXml().release());
-
-            for (auto& s : r->slots)
-            {
-                auto* e = re->createNewChildElement("Slot");
-                e->addChildElement(s.desc.createXml().release());
-                e->setAttribute("bypass", s.node->isBypassed());
-
-                juce::MemoryBlock mb;
-                s.node->getProcessor()->getStateInformation(mb);
-                e->setAttribute("state", mb.toBase64Encoding());
-            }
-        }
+            root->addChildElement(createRackElement(*r).release());
 
         auto* inputs = root->createNewChildElement("Inputs");
         for (int i = 0; i < kMaxInputBuses; ++i)
@@ -1537,10 +1651,16 @@ private:
         return nullptr;
     }
 
-    int createRack(const juce::String& name, int inPair, int outPair)
+    int createRack(const juce::String& name, int inPair, int outPair, juce::uint32 forcedId = 0)
     {
         auto r = std::make_unique<Rack>();
-        r->id = nextRackId++;
+        if (forcedId != 0)
+        {
+            r->id = forcedId;
+            nextRackId = juce::jmax(nextRackId, forcedId + 1);
+        }
+        else
+            r->id = nextRackId++;
         r->name = name;
         r->inPair = inPair;
         r->outPair = outPair;
@@ -1569,6 +1689,201 @@ private:
         graph.removeNode(r.eqNode->nodeID);
         graph.removeNode(r.faderNode->nodeID);
         racks.erase(racks.begin() + i);
+    }
+
+    //--------------------------------------------------------------------------
+    // History internals. Entries refer to racks by id and to slots by position, which is safe because
+    // the history is linear: when an entry is undone, the rack is exactly as it was right after it.
+    struct HistoryEntry
+    {
+        juce::String label;
+        std::function<void()> undo, redo;
+    };
+
+    struct SlotBox
+    {
+        juce::PluginDescription desc;
+        juce::MemoryBlock state;
+        bool bypassed = false;
+    };
+
+    struct GainEdit
+    {
+        juce::uint32 rackId = 0;
+        std::shared_ptr<float> newValue;
+        int historyIndex = -1;
+        double timeMs = 0.0;
+    };
+
+    void pushHistory(const juce::String& label, std::function<void()> undoFn, std::function<void()> redoFn)
+    {
+        if (replaying > 0)
+            return;
+        history.resize((size_t) undoPos);
+        history.push_back({ label, std::move(undoFn), std::move(redoFn) });
+        if (history.size() > 200)
+            history.erase(history.begin());
+        undoPos = (int) history.size();
+        gainEdit = {};
+    }
+
+    int indexOfRack(juce::uint32 id) const
+    {
+        for (size_t k = 0; k < racks.size(); ++k)
+            if (racks[k]->id == id) return (int) k;
+        return -1;
+    }
+
+    template <typename T>
+    void recordValue(const juce::String& label, juce::uint32 rackId, T oldV, T newV, std::function<void(int, T)> apply)
+    {
+        if (replaying > 0 || oldV == newV)
+            return;
+        pushHistory(label,
+                    [this, rackId, oldV, apply] { const int k = indexOfRack(rackId); if (k >= 0) apply(k, oldV); },
+                    [this, rackId, newV, apply] { const int k = indexOfRack(rackId); if (k >= 0) apply(k, newV); });
+    }
+
+    void captureSlot(Rack& r, int pos, SlotBox& box)
+    {
+        box.desc = r.slots[(size_t) pos].desc;
+        box.bypassed = r.slots[(size_t) pos].node->isBypassed();
+        box.state.reset();
+        r.slots[(size_t) pos].node->getProcessor()->getStateInformation(box.state);
+    }
+
+    void removeSlotById(juce::uint32 rackId, int pos, const std::shared_ptr<SlotBox>& box)
+    {
+        auto* r = findRack(rackId);
+        if (r == nullptr || pos < 0 || pos >= (int) r->slots.size())
+            return;
+        captureSlot(*r, pos, *box);
+        removeSlotFrom(*r, pos);
+        rebuildConnections();
+    }
+
+    void addSlotById(juce::uint32 rackId, int pos, const std::shared_ptr<SlotBox>& box)
+    {
+        historyBusy = true;                        // the plugin loads asynchronously: no undo until it is in
+        addPluginTo(rackId, box->desc, [this](const juce::String&) { historyBusy = false; notify(); },
+                    box->state, box->bypassed, pos, false);
+    }
+
+    // `added` = the recorded action added the plugin (undo removes it); otherwise it removed it.
+    void pushSlotEntry(const juce::String& label, juce::uint32 rackId, int pos,
+                       const std::shared_ptr<SlotBox>& box, bool added)
+    {
+        if (added)
+            pushHistory(label, [this, rackId, pos, box] { removeSlotById(rackId, pos, box); },
+                               [this, rackId, pos, box] { addSlotById(rackId, pos, box); });
+        else
+            pushHistory(label, [this, rackId, pos, box] { addSlotById(rackId, pos, box); },
+                               [this, rackId, pos, box] { removeSlotById(rackId, pos, box); });
+    }
+
+    void moveWithin(juce::uint32 rackId, int from, int to)
+    {
+        auto* r = findRack(rackId);
+        const int n = r != nullptr ? (int) r->slots.size() : 0;
+        if (r == nullptr || from < 0 || to < 0 || from >= n || to >= n || from == to)
+            return;
+        auto s = r->slots[(size_t) from];
+        r->slots.erase(r->slots.begin() + from);
+        r->slots.insert(r->slots.begin() + to, s);
+        rebuildConnections();
+    }
+
+    void recordMove(juce::uint32 rackId, int from, int to)
+    {
+        pushHistory("Move plugin", [this, rackId, from, to] { moveWithin(rackId, to, from); },
+                                   [this, rackId, from, to] { moveWithin(rackId, from, to); });
+    }
+
+    void setSlotBypass(juce::uint32 rackId, int pos, bool b)
+    {
+        if (auto* r = findRack(rackId))
+            if (pos >= 0 && pos < (int) r->slots.size())
+                r->slots[(size_t) pos].node->setBypassed(b);
+    }
+
+    void recordBypassAll(Rack& r, bool b)
+    {
+        if (replaying > 0 || r.slots.empty())
+            return;
+        auto old = std::make_shared<std::vector<bool>>();
+        bool changes = false;
+        for (auto& sl : r.slots)
+        {
+            old->push_back(sl.node->isBypassed());
+            changes = changes || sl.node->isBypassed() != b;
+        }
+        if (! changes)
+            return;
+        const auto id = r.id;
+        pushHistory(b ? "Bypass all plugins" : "Enable all plugins",
+                    [this, id, old] { for (size_t k = 0; k < old->size(); ++k) setSlotBypass(id, (int) k, (*old)[k]); },
+                    [this, id, b, old] { for (size_t k = 0; k < old->size(); ++k) setSlotBypass(id, (int) k, b); });
+    }
+
+    void removeRackById(juce::uint32 id)
+    {
+        const int i = indexOfRack(id);
+        if (i < 0 || getNumRacks() <= 1)
+            return;
+        destroyRack(i);
+        if (selected >= getNumRacks()) selected = getNumRacks() - 1;
+        else if (i < selected) --selected;
+        rebuildConnections();
+        applyMuteSolo();
+    }
+
+    // Brings a rack back with its settings, then its plugins one after the other (they load asynchronously).
+    void restoreRack(juce::uint32 id, const std::shared_ptr<juce::XmlElement>& el, int index,
+                     std::function<void()> done)
+    {
+        const int added = createRack(el->getStringAttribute("name", "Rack"), -1, -1, id);
+        applyRackSettings(*racks[(size_t) added], *el);
+
+        index = juce::jlimit(0, (int) racks.size() - 1, index);
+        std::rotate(racks.begin() + index, racks.begin() + added, racks.begin() + added + 1);
+        selected = index;
+        rebuildConnections();
+        applyMuteSolo();
+
+        auto pending = std::make_shared<std::vector<juce::XmlElement*>>();
+        for (auto* se : el->getChildWithTagNameIterator("Slot"))
+            pending->push_back(se);
+
+        if (pending->empty())
+        {
+            if (done) done();
+            return;
+        }
+
+        historyBusy = true;
+        auto next = std::make_shared<std::function<void(size_t)>>();
+        *next = [this, id, el, pending, next, done](size_t k)
+        {
+            if (k >= pending->size())
+            {
+                historyBusy = false;
+                notify();
+                if (done) done();
+                return;
+            }
+            juce::PluginDescription d;
+            auto* dx = (*pending)[k]->getFirstChildElement();
+            if (dx == nullptr || ! d.loadFromXml(*dx))
+            {
+                (*next)(k + 1);
+                return;
+            }
+            juce::MemoryBlock mb;
+            mb.fromBase64Encoding((*pending)[k]->getStringAttribute("state"));
+            addPluginTo(id, d, [next, k](const juce::String&) { (*next)(k + 1); }, mb,
+                        (*pending)[k]->getBoolAttribute("bypass"), -1, false);
+        };
+        (*next)(0);
     }
 
     // True when the rack holds the same plugins, in the same order, as a rack stored in a snapshot.
@@ -1746,7 +2061,7 @@ private:
     // time the plugin has loaded, in which case it is dropped).
     void addPluginTo(juce::uint32 rackId, const juce::PluginDescription& d,
                      std::function<void(const juce::String&)> done,
-                     juce::MemoryBlock state, bool bypassed, int insertAt)
+                     juce::MemoryBlock state, bool bypassed, int insertAt, bool record = true)
     {
         double sr = sampleRate;
         int bs = blockSize;
@@ -1771,7 +2086,7 @@ private:
         std::weak_ptr<int> alive = aliveToken;
 
         // Puts a loaded plugin (in-process or in a helper process) into the rack.
-        auto finish = [this, alive, d, done, state, bypassed, rackId, insertAt]
+        auto finish = [this, alive, d, done, state, bypassed, rackId, insertAt, record]
                       (std::unique_ptr<juce::AudioProcessor> proc)
         {
             if (alive.expired())
@@ -1796,6 +2111,13 @@ private:
             slot.node = node;
             slot.desc = d;
             rack->slots.insert(rack->slots.begin() + pos, slot);
+
+            if (record)
+            {
+                auto box = std::make_shared<SlotBox>();
+                box->desc = d;
+                pushSlotEntry("Add plugin", rackId, pos, box, true);
+            }
 
             rebuildConnections();
             notify();
@@ -1874,6 +2196,7 @@ private:
     {
         auto session = toSession(*xml);
         const unsigned int generation = ++loadGeneration;
+        clearHistory();
 
         while (! racks.empty())
             destroyRack(0);
@@ -1937,7 +2260,7 @@ private:
         addPluginTo(rackId, d,
                     [this, session, pending, idx, generation, done](const juce::String&)
                     { loadNext(session, pending, idx + 1, generation, done); },
-                    mb, e->getBoolAttribute("bypass"), -1);
+                    mb, e->getBoolAttribute("bypass"), -1, false);
     }
 
     // Accepts both the current <Session> format and the older single-<Rack> format.
@@ -2097,6 +2420,11 @@ private:
     std::array<std::shared_ptr<juce::XmlElement>, kNumSnapshots> snapshots;
     std::array<SnapSettings, kNumSnapshots> snapSettings;
     std::vector<Fade> fades;
+    std::vector<HistoryEntry> history;
+    int undoPos = 0;
+    int replaying = 0;
+    bool historyBusy = false;
+    GainEdit gainEdit;
     FadeTimer fadeTimer { *this };
     int fadeTicks = 0;
     int currentSnapshot = -1;
