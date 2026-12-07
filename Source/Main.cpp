@@ -339,6 +339,10 @@ public:
         }
 
         juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel);
+        // A live host should not be slowed down or put to sleep by the system.
+        juce::Process::setPriority(juce::Process::HighPriority);
+        juce::Desktop::getInstance().setScreenSaverEnabled(false);
+
         mainWindow = std::make_unique<MainWindow>(getApplicationName());
     }
 

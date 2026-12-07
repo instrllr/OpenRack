@@ -2043,6 +2043,7 @@ public:
             m.addItem(1, "Scan plugins...");
             m.addItem(2, "Audio settings...", engine.ownsAudioDevice());
             m.addItem(3, "Hot plugins...");
+            m.addItem(4, "Audio health...", engine.ownsAudioDevice());
             juce::Component::SafePointer<MainComponent> safe(this);
             m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&setupBtn), [safe](int r)
             {
@@ -2050,6 +2051,7 @@ public:
                 if (r == 1) safe->showScanner();
                 if (r == 2) safe->showAudioSettings();
                 if (r == 3) safe->showHotMenu();
+                if (r == 4) safe->showAudioHealth();
             });
         };
         loadBtn.onClick = [this] { toggleShows(); };
@@ -2364,11 +2366,49 @@ public:
         engine.knownPlugins.removeChangeListener(this);
     }
 
-    // Double-click the status bar to reset the dropout counter and peak CPU.
+    // Double-click the status bar to reset the dropout counter and peak CPU; right-click for the health report.
     void mouseDoubleClick(const juce::MouseEvent& e) override
     {
         if (statusBar.contains(e.getPosition()))
             engine.resetDropouts();
+    }
+
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu() && statusBar.contains(e.getPosition()) && engine.ownsAudioDevice())
+            showAudioHealth();
+    }
+
+    // A plain-language report: load, every dropout with what was happening, and what to change.
+    void showAudioHealth()
+    {
+        juce::String t;
+        t << "CPU now " << engine.getLoadPercent() << "%, peak " << engine.getPeakLoadPercent()
+          << "%.   Dropouts: " << engine.getDropouts() << "\n\n";
+
+        const auto& log = engine.getDropoutLog();
+        if (log.empty())
+            t << "No dropouts since the counter was reset.\n\n";
+        else
+        {
+            t << "Dropouts (most recent last):\n";
+            const size_t from = log.size() > 12 ? log.size() - 12 : 0;
+            for (size_t k = from; k < log.size(); ++k)
+            {
+                const auto& e = log[k];
+                const int sec = (int) e.atSeconds;
+                t << "  " << juce::String(sec / 60) << ":" << juce::String(sec % 60).paddedLeft('0', 2)
+                  << "   CPU " << e.loadPercent << "%"
+                  << (e.action.isNotEmpty() ? "   right after: " + e.action : juce::String()) << "\n";
+            }
+            t << "\n";
+        }
+
+        t << "What to try:\n";
+        for (auto& tip : engine.getAudioAdvice())
+            t << "  - " << tip << "\n";
+
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "Audio health", t);
     }
 
     void paint(juce::Graphics& g) override
@@ -2463,6 +2503,8 @@ public:
         g.fillEllipse((float) statusBar.getX() + 2.0f, (float) statusBar.getCentreY() - 3.0f, 7.0f, 7.0f);
         g.setColour(Theme::muted());
         g.setFont(juce::FontOptions(12.0f));
+        if (engine.ownsAudioDevice() && engine.getLoadPercent() >= 90)       g.setColour(juce::Colour(0xffff6b6b));
+        else if (engine.ownsAudioDevice() && engine.isHeadroomLow())          g.setColour(Theme::warning());
         g.drawText(statusText, statusBar.withTrimmedLeft(18).withTrimmedRight(80), juce::Justification::centredLeft, true);
     }
 
@@ -3429,7 +3471,7 @@ private:
 
     //--------------------------------------------------------------------------
     // Menu bar (macOS) and its commands
-    enum Cmd { cmdUndo = 0x6ff0, cmdRedo, cmdSettings = 0x7001, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
+    enum Cmd { cmdUndo = 0x6ff0, cmdRedo, cmdHealth, cmdSettings = 0x7001, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
                cmdViewRack, cmdViewOverview, cmdViewShows, cmdViewPatch, cmdViewSoundcheck };
 
     juce::StringArray getMenuBarNames() override { return { "Edit", "Settings", "View" }; }
@@ -3450,6 +3492,8 @@ private:
             m.addSeparator();
             m.addCommandItem(&commandManager, cmdScan);
             m.addCommandItem(&commandManager, cmdHot);
+            m.addSeparator();
+            m.addCommandItem(&commandManager, cmdHealth);
         }
         else
         {
@@ -3468,7 +3512,7 @@ private:
 
     void getAllCommands(juce::Array<juce::CommandID>& c) override
     {
-        c.addArray({ cmdUndo, cmdRedo, cmdSettings, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
+        c.addArray({ cmdUndo, cmdRedo, cmdHealth, cmdSettings, cmdAudio, cmdScan, cmdHot, cmdMidi, cmdInputs,
                      cmdViewRack, cmdViewOverview, cmdViewShows, cmdViewPatch, cmdViewSoundcheck });
     }
 
@@ -3490,6 +3534,7 @@ private:
             case cmdSettings:      info.setInfo("Settings...", "Audio device, sample rate and buffer size", "Settings", 0);
                                    info.addDefaultKeypress(',', mod); break;
             case cmdAudio:         info.setInfo("Audio Settings...", "Audio device, sample rate and buffer size", "Settings", 0); break;
+            case cmdHealth:        info.setInfo("Audio Health...", "Dropouts, CPU load and tips", "Settings", 0); break;
             case cmdScan:          info.setInfo("Scan Plugins...", "Find the plugins installed on this computer", "Settings", 0); break;
             case cmdHot:           info.setInfo("Hot Plugins...", "Pinned and most-used plugins", "Settings", 0); break;
             case cmdMidi:          info.setInfo("MIDI Control...", "MIDI controllers and mappings", "Settings", 0); break;
@@ -3511,6 +3556,7 @@ private:
             case cmdRedo:           engine.redo(); return true;
             case cmdSettings:
             case cmdAudio:          if (engine.ownsAudioDevice()) showAudioSettings(); return true;
+            case cmdHealth:         showAudioHealth(); return true;
             case cmdScan:           showScanner(); return true;
             case cmdHot:            showHotMenu(); return true;
             case cmdMidi:           if (! midiPanel.isVisible()) toggleMidi(); return true;

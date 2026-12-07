@@ -381,7 +381,51 @@ public:
     // one block, or when the driver itself reports an xrun.
     int getDropouts() const { return dropouts.load(); }
     int getPeakLoadPercent() const { return (int) std::lround(peakLoad.load() * 100.0f); }
-    void resetDropouts() { dropouts.store(0); peakLoad.store(0.0f); lastXruns = -1; }
+    void resetDropouts() { dropouts.store(0); peakLoad.store(0.0f); lastXruns = -1; dropoutLog.clear(); }
+
+    // Smoothed load of the audio callback (0 to 100 and beyond), and whether there is little headroom left.
+    int getLoadPercent() const { return (int) std::lround(loadAvg.load() * 100.0f); }
+    bool isHeadroomLow() const { return loadAvg.load() > 0.7f; }
+
+    // Every dropout since the counter was last reset, with what was happening at the time.
+    struct DropoutEvent
+    {
+        double atSeconds = 0.0;
+        int loadPercent = 0;
+        int count = 0;
+        juce::String action;
+    };
+
+    const std::vector<DropoutEvent>& getDropoutLog() const { return dropoutLog; }
+
+    // Plain-language suggestions based on the current audio settings and load.
+    juce::StringArray getAudioAdvice() const
+    {
+        juce::StringArray tips;
+        if (auto* dev = deviceManager.getCurrentAudioDevice())
+        {
+            const int bs = dev->getCurrentBufferSizeSamples();
+            const double sr = dev->getCurrentSampleRate();
+            if (bs < 128)
+                tips.add("The buffer is only " + juce::String(bs) + " samples. Try 128 or 256: it adds a few milliseconds but is far safer.");
+            if (sr > 48000.0)
+                tips.add("At " + juce::String((int) sr) + " Hz the plugins have to work twice as hard as at 48 kHz. Use 44.1 or 48 kHz unless you need more.");
+            if (getPeakLoadPercent() > 70)
+                tips.add("The CPU peaked at " + juce::String(getPeakLoadPercent()) + "%. Keep it under about 70% for headroom: bypass or remove the heaviest plugins, or raise the buffer.");
+            if (! dropoutLog.empty())
+            {
+                int nearAction = 0;
+                for (auto& e : dropoutLog)
+                    if (e.action.isNotEmpty())
+                        ++nearAction;
+                if (nearAction * 2 >= (int) dropoutLog.size())
+                    tips.add("Most dropouts happened right after loading a plugin, recalling a snapshot or editing a rack. Do these between songs, not during them.");
+            }
+        }
+        tips.add("Plug the computer in, turn off sleep and low power mode, and close other apps (browsers, mail, backups) during a show.");
+        tips.add("Use a dedicated audio interface directly on the computer, not through a USB hub. Wi-Fi and Bluetooth off if you can.");
+        return tips;
+    }
 
     // Message thread, every ~0.5 s. Announces new dropouts and brings a lost audio / MIDI device back.
     void pollDevices()
@@ -394,6 +438,17 @@ public:
         {
             if (onMessage)
                 onMessage("Audio dropout! (" + juce::String(d) + " so far) - raise the buffer size or lighten the racks");
+
+            const auto nowMs = juce::Time::getMillisecondCounterHiRes();
+            DropoutEvent ev;
+            ev.atSeconds = (nowMs - startedMs) / 1000.0;
+            ev.loadPercent = getLoadPercent();
+            ev.count = d - shownDropouts;
+            if (nowMs - lastActionMs < 4000.0)
+                ev.action = lastAction;
+            dropoutLog.push_back(ev);
+            if (dropoutLog.size() > 100)
+                dropoutLog.erase(dropoutLog.begin());
             shownDropouts = d;
         }
         else if (d < shownDropouts)
@@ -1239,6 +1294,8 @@ public:
         auto xml = snapshots[(size_t) i];
         currentSnapshot = i;
         clearHistory();            // a recall changes too much to step back through
+        lastAction = "Snapshot " + juce::String(i + 1) + " recalled";
+        lastActionMs = juce::Time::getMillisecondCounterHiRes();
 
         // Same racks with the same plugins in the same order? Then only settings change.
         std::vector<juce::XmlElement*> rackEls;
@@ -1563,6 +1620,7 @@ private:
             const float load = (float) ((t1 - t0) / budget);
             if (load > engine.peakLoad.load())
                 engine.peakLoad.store(load);
+            engine.loadAvg.store(engine.loadAvg.load() * 0.98f + load * 0.02f);
 
             bool bad = load > 1.0f;
             if (lastStart > 0.0 && t0 - lastStart > budget * 1.8 + 2.0)
@@ -1720,6 +1778,8 @@ private:
 
     void pushHistory(const juce::String& label, std::function<void()> undoFn, std::function<void()> redoFn)
     {
+        lastAction = label;
+        lastActionMs = juce::Time::getMillisecondCounterHiRes();
         if (replaying > 0)
             return;
         history.resize((size_t) undoPos);
@@ -2200,6 +2260,8 @@ private:
         auto session = toSession(*xml);
         const unsigned int generation = ++loadGeneration;
         clearHistory();
+        lastAction = "Show loaded";
+        lastActionMs = juce::Time::getMillisecondCounterHiRes();
 
         while (! racks.empty())
             destroyRack(0);
@@ -2379,6 +2441,11 @@ private:
     bool paramLocked = false;
     std::atomic<int> dropouts { 0 };
     std::atomic<float> peakLoad { 0.0f };
+    std::atomic<float> loadAvg { 0.0f };
+    std::vector<DropoutEvent> dropoutLog;
+    juce::String lastAction;
+    double lastActionMs = -1.0e9;
+    double startedMs = juce::Time::getMillisecondCounterHiRes();
     int shownDropouts = 0, lastXruns = -1, missingTicks = 0, midiTicks = 0;
     bool deviceLost = false;
     juce::AudioDeviceManager::AudioDeviceSetup wantedSetup;
